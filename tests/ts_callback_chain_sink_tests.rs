@@ -193,3 +193,71 @@ app.get('/display', route);
         );
     }
 }
+
+#[test]
+fn nested_response_callbacks_keep_port_and_header_inputs_separate() {
+    let template = r#"const http = require('http');
+const app = require('express')();
+function record(port, value, writer) {
+    return new Promise((resolve) => {
+        const options = {hostname: '127.0.0.1', port};
+        const call = http.request(options, (res) => {
+            res.on('end', () => {
+                CALLBACK
+            });
+        });
+        call.end();
+    });
+}
+function display(req, res) {
+    const port = req.query.port;
+    const color = req.query.color;
+    record(port, 'fixed', res);
+    record(1234, color, res);
+    record(1234, 'fixed', res);
+}
+app.get('/view', display);
+"#;
+    let mut config = common::test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    for ext in ["js", "ts"] {
+        for (callback, writes_header) in [
+            ("resolve({headers: res.headers});", false),
+            ("writer.setHeader('X-Color', value); resolve();", true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let code = template.replace("CALLBACK", callback);
+            std::fs::write(dir.path().join(format!("record.{ext}")), code).unwrap();
+            let findings = nyx_scanner::scan_no_index(dir.path(), &config).unwrap();
+            let mut flows: Vec<_> = findings
+                .iter()
+                .filter(|finding| finding.id.starts_with("taint-"))
+                .map(|finding| (finding.line, finding.evidence.as_ref().unwrap().sink_caps))
+                .collect();
+            flows.sort_unstable();
+            let mut expected = vec![(17, Cap::SSRF.bits())];
+            if writes_header {
+                expected.push((18, Cap::HEADER_INJECTION.bits()));
+            }
+            assert_eq!(flows, expected, "{ext}: {callback}");
+        }
+    }
+}
+
+#[test]
+fn callback_registration_reports_a_captured_destination_once() {
+    let source = "const target = window.location.hash;\nfunction run(res) { register(() => res.redirect(target)); }\nrun(res);";
+    let mut config = common::test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    for ext in ["js", "ts"] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(format!("callback.{ext}")), source).unwrap();
+        let findings = nyx_scanner::scan_no_index(dir.path(), &config).unwrap();
+        let sites: Vec<_> = findings
+            .iter()
+            .filter(|finding| finding.id.starts_with("taint-open-redirect"))
+            .map(|finding| (finding.line, finding.col))
+            .collect();
+        assert_eq!(sites, [(2, 36)], "{ext}");
+    }
+}

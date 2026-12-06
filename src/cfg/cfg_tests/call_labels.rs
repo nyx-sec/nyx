@@ -690,6 +690,24 @@ app.get('/probe', (req, res) => {
 }
 
 #[test]
+fn direct_gate_keeps_its_payload_separate_from_the_callback() {
+    let src = br#"const http = require('http');
+function fetchPage(target, res) {
+  http.get(target, () => { res.send('done'); });
+}"#;
+    let ts_lang = Language::from(tree_sitter_javascript::LANGUAGE);
+    let file = parse_to_file_cfg(src, "javascript", ts_lang);
+    let nodes = file_cfg_nodes(&file);
+    let request = nodes
+        .iter()
+        .find(|node| node.call.callee.as_deref() == Some("http.get"))
+        .expect("request call");
+    assert!(request.taint.labels.contains(&DataLabel::Sink(Cap::SSRF)));
+    assert!(request.call.hoisted_sink.is_none());
+    assert_eq!(request.call.sink_payload_args.as_deref(), Some(&[0][..]));
+}
+
+#[test]
 fn js_sink_assignment_member_source_is_pre_emitted() {
     let src = b"function f() {\n\
                   const el = document.getElementById('a');\n\

@@ -750,7 +750,6 @@ pub(in crate::cfg) fn push_node<'a>(
     {
         let hoisted_is_sink = matches!(found, DataLabel::Sink(_));
         let hoisted_is_source = matches!(found, DataLabel::Source(_));
-        labels.push(found);
         // When the hoisted label is a Sink contributed from inside a
         // callback-argument function literal (the `sequelize.transaction(async
         // (t) => { sequelize.query(`…`, opts) })` idiom), record the INNER sink
@@ -777,6 +776,11 @@ pub(in crate::cfg) fn push_node<'a>(
                 hoisted_sink = Some(Box::new(compute_hoisted_sink(inner, lang, code)));
             }
         }
+        // The callback has its own CFG. Its sink consumes the callback's
+        // operands and must not consume the registration call's operands.
+        if !member_sink_in_callback {
+            labels.push(found);
+        }
         // Update text so the callee name reflects the source.
         // Preserve the original callee in outer_callee so inter-procedural
         // summary resolution can still find the wrapping function
@@ -789,7 +793,7 @@ pub(in crate::cfg) fn push_node<'a>(
         // and the synthetic `source_to_callback` emission recognise it.
         // The Source label still attaches, so the resolved-value taint
         // flows from the inner `Promise.resolve(req.body)`.
-        if !outer_is_promise_callback {
+        if !outer_is_promise_callback && !member_sink_in_callback {
             let callback_source = hoisted_is_source
                 && crate::cfg::lower::stores::is_js_ts_lang(lang)
                 && scope
@@ -1428,6 +1432,11 @@ pub(in crate::cfg) fn push_node<'a>(
                             .is_empty()
                     {
                         continue;
+                    }
+                    if member_sink_in_callback {
+                        // The gate uses this call's payload, independently
+                        // of any literal in the callback.
+                        hoisted_sink = None;
                     }
                     if has_sink_label {
                         if !labels.contains(&gm.label) {
