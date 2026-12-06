@@ -49,6 +49,7 @@ pub use catalog::{
     CAP_RULE_REGISTRY, CapRuleMeta, RuleInfo, canonical_lang, cap_rule_meta, cap_to_name,
     custom_rule_id, enumerate_builtin_rules, parse_cap, rule_id, rule_id_for_caps,
 };
+pub(crate) use classifier::runtime_label;
 pub use classifier::{classify, classify_all};
 pub use gates::{
     GateMatch, classify_all_ctx, classify_gated_matches, classify_gated_only, classify_gated_sink,

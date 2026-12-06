@@ -364,6 +364,13 @@ fn status_is<'t>(
     false
 }
 
+pub(super) fn is_read_all(call: Node, code: &[u8]) -> bool {
+    selector_call(call, code).is_some_and(|(q, method)| {
+        method == "ReadAll"
+            && go_import_at(q, code).is_some_and(|i| matches!(i.path.as_str(), "io" | "io/ioutil"))
+    })
+}
+
 pub(super) fn selector_call<'n, 'c>(call: Node<'n>, code: &'c [u8]) -> Option<(Node<'n>, &'c str)> {
     if call.fkind() != "call_expression" {
         return None;
