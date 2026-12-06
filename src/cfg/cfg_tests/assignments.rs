@@ -1581,6 +1581,8 @@ fn php_concatenation_keeps_only_string_operands() {
         ("($value ? 'on' : 'off') . $value", true),
         ("$value . ($value ? 'on' : 'off')", true),
         (r#"($value ? "note $value" : 'hidden')"#, true),
+        ("($flag ? 'visible' $value : 'hidden')", true),
+        ("(($flag ? 'visible' : 'hidden') $value)", true),
     ] {
         let code = format!(
             "<?php\nfunction line($value) {{ $text = '[' . {expression} . ']'; echo $text; }}"

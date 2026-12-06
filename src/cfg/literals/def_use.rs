@@ -44,7 +44,9 @@ fn assignment_value_uses(
                 .child_by_field_name("operator")
                 .is_some_and(|op| op.fkind() == ".")
     };
-    if lang != "php" || !concatenate(crate::cfg::conditions::unwrap_parens(rhs)) {
+    // Parser recovery can leave extra operands outside the left and right fields.
+    if lang != "php" || rhs.has_error() || !concatenate(crate::cfg::conditions::unwrap_parens(rhs))
+    {
         collect_idents_with_paths(rhs, code, idents, paths);
         return;
     }
