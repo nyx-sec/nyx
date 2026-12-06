@@ -1414,7 +1414,7 @@ impl RouteReply {
     let contract = "pub trait Make { fn yes(s: &str) -> Self; fn no(s: &str) -> Self; }";
     std::fs::write(
         src.join("lib.rs"),
-        "mod active; mod ordinary; mod generic; #[cfg(any())] mod omitted;",
+        format!("{contract}\nmod active; mod ordinary; mod generic; #[cfg(any())] mod omitted;"),
     )
     .unwrap();
     for (name, decision) in [
@@ -1422,14 +1422,14 @@ impl RouteReply {
         ("ordinary", handler.replace("fn choose(", "fn choose<T>(")),
         (
             "generic",
-            handler.replace("fn choose(", "fn choose<r#RouteReply: Make>("),
+            handler.replace("fn choose(", "fn choose<r#RouteReply: super::Make>("),
         ),
         ("omitted", handler.to_string()),
         ("unreferenced", handler.to_string()),
     ] {
         std::fs::write(
             src.join(format!("{name}.rs")),
-            format!("{response}\n{contract}\n{decision}"),
+            format!("{response}\n{decision}"),
         )
         .unwrap();
     }

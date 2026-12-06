@@ -102,7 +102,7 @@ impl Comparison {
             ),
             Decision::UnreachableDenial => (
                 "rs.auth.unreachable_denial",
-                "A constant boolean operand prevents this comparison from selecting the HTTP denial response.",
+                "A constant boolean operand makes the branch that constructs a response with status 401 or 403 unreachable.",
             ),
         }
     }
