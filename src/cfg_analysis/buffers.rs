@@ -331,6 +331,8 @@ fn exact_interval(i: &IntervalFact) -> Option<i64> {
 struct FnSyntax<'t, 'c> {
     body: Node<'t>,
     code: &'c [u8],
+    /// Copy bounds on selected literal branches must hold on every feasible path.
+    literal_paths: bool,
 }
 
 /// A local variable declaration found by scope lookup.
@@ -718,6 +720,41 @@ impl<'t, 'c> FnSyntax<'t, 'c> {
         }
     }
 
+    /// C integer literals denote nonnegative mathematical values in comparisons
+    /// until an operator or conversion changes their type or value.
+    fn literal_condition(&self, condition: Node, lang: Lang) -> Option<bool> {
+        let condition = if condition.kind() == "condition_clause" {
+            if condition.child_by_field_name("initializer").is_some() {
+                return None;
+            }
+            condition.child_by_field_name("value")?
+        } else {
+            condition
+        };
+        let number = |n: Node| {
+            let n = strip_parens(n);
+            (n.kind() == "number_literal").then(|| parse_c_int(self.text(n)))?
+        };
+        let mut expr = strip_parens(condition);
+        let mut negate = false;
+        while expr.kind() == "unary_expression"
+            && expr.child_by_field_name("operator")?.kind() == "!"
+        {
+            negate = !negate;
+            expr = strip_parens(expr.child_by_field_name("argument")?);
+        }
+        let value = match expr.kind() {
+            "true" | "false" if lang == Lang::Cpp => expr.kind() == "true",
+            "binary_expression" => {
+                let left = number(expr.child_by_field_name("left")?)?;
+                let right = number(expr.child_by_field_name("right")?)?;
+                compare_integers(expr.child_by_field_name("operator")?.kind(), left, right)?
+            }
+            _ => number(expr)? != 0,
+        };
+        Some(value != negate)
+    }
+
     /// Fold a size or count expression.
     fn eval(&self, e: Node<'t>) -> Option<Quantity> {
         self.eval_with(e, 0, &mut |_, _| None)
@@ -733,9 +770,10 @@ impl<'t, 'c> FnSyntax<'t, 'c> {
         if depth > 16 {
             return None;
         }
-        match e.kind() {
+        let value = match e.kind() {
             "number_literal" => parse_c_int(self.text(e)).map(Quantity::number),
             "parenthesized_expression" => self.eval_with(e.named_child(0)?, depth + 1, leaf),
+            "cast_expression" if self.literal_paths => None,
             "cast_expression" => self.eval_with(e.child_by_field_name("value")?, depth + 1, leaf),
             "sizeof_expression" => self.eval_sizeof(e),
             "binary_expression" => {
@@ -745,7 +783,18 @@ impl<'t, 'c> FnSyntax<'t, 'c> {
                 combine(op, l, r)
             }
             _ => leaf(e, depth),
-        }
+        }?;
+        // Every operation stays inside the range shared by the promoted C
+        // integer types. A later small result cannot undo an earlier wrap.
+        self.checked_count(value)
+    }
+
+    fn checked_count(&self, value: Quantity) -> Option<Quantity> {
+        (!self.literal_paths
+            || value
+                .exact()
+                .is_some_and(|n| (0..=i64::from(i16::MAX)).contains(&n)))
+        .then_some(value)
     }
 
     fn eval_sizeof(&self, e: Node<'t>) -> Option<Quantity> {
@@ -816,6 +865,18 @@ fn strip_parens(mut e: Node) -> Node {
     e
 }
 
+fn compare_integers(op: &str, left: i64, right: i64) -> Option<bool> {
+    Some(match op {
+        "<" => left < right,
+        "<=" => left <= right,
+        ">" => left > right,
+        ">=" => left >= right,
+        "==" => left == right,
+        "!=" => left != right,
+        _ => return None,
+    })
+}
+
 fn combine(op: &str, l: Quantity, r: Quantity) -> Option<Quantity> {
     let checked = |c: IntervalFact| (c.lo.is_some_and(|lo| lo >= 0) && c.hi.is_some()).then_some(c);
     match op {
@@ -884,7 +945,11 @@ impl<'t, 'c> HiddenWrites<'t, 'c> {
         lang: Lang,
         lengths: &Lengths<'_, 't, 'c>,
     ) -> Self {
-        let syn = FnSyntax { body, code };
+        let syn = FnSyntax {
+            body,
+            code,
+            literal_paths: false,
+        };
         let text = |n: Node| n.utf8_text(code).unwrap_or("").to_string();
         let mut out = HiddenWrites {
             lang,
@@ -899,6 +964,9 @@ impl<'t, 'c> HiddenWrites<'t, 'c> {
         };
         let mut stack = vec![body];
         while let Some(n) = stack.pop() {
+            if lengths.inactive.contains(&n.id()) {
+                continue;
+            }
             let written = match n.kind() {
                 "assignment_expression" => n.child_by_field_name("left"),
                 "update_expression" => n.child_by_field_name("argument"),
@@ -1245,7 +1313,7 @@ struct BodyFacts<'a, 't, 'c> {
     syn: FnSyntax<'t, 'c>,
     hidden: HiddenWrites<'t, 'c>,
     root: Node<'t>,
-    cache: HashMap<SsaValue, ExtentFact>,
+    cache: HashMap<(SsaValue, bool), ExtentFact>,
     /// Per name, whether the SSA form has a definition for each statement
     /// that rebinds it.
     seen_writes: std::cell::RefCell<HashMap<String, bool>>,
@@ -1262,11 +1330,12 @@ impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
         ssa: &'a SsaBody,
         fn_body: Node<'t>,
         file: &'a BufferFile<'t, 'c>,
+        inactive: HashSet<usize>,
     ) -> Self {
         let BufferFile {
             root, code, lang, ..
         } = *file;
-        let lengths = Lengths::new(fn_body, code, &file.names);
+        let lengths = Lengths::new(fn_body, code, &file.names, inactive);
         BodyFacts {
             cfg: &body.graph,
             entry: body.entry,
@@ -1275,6 +1344,7 @@ impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
             syn: FnSyntax {
                 body: fn_body,
                 code,
+                literal_paths: false,
             },
             hidden: HiddenWrites::collect(fn_body, root, code, lang, &lengths),
             root,
@@ -1768,7 +1838,9 @@ impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
                     };
                     total = match total {
                         None => Some(q),
-                        Some(t) => combine("*", t, q),
+                        Some(t) => {
+                            combine("*", t, q).and_then(|product| self.syn.checked_count(product))
+                        }
                     };
                 }
                 let size = total.and_then(|q| q.as_size(&Unit::Byte));
@@ -1802,7 +1874,7 @@ impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
     }
 
     /// Extent of the object the expression `e`, read at `node`, refers to.
-    fn extent_at(&mut self, node: NodeIndex, e: Node<'t>) -> ExtentFact {
+    fn extent_at(&mut self, node: NodeIndex, e: Node<'t>, require_object: bool) -> ExtentFact {
         let e = strip(e);
         if e.kind() != "identifier" {
             return ExtentFact::Top;
@@ -1823,12 +1895,20 @@ impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
                 else {
                     return ExtentFact::Top;
                 };
-                if let Some(f) = self.cache.get(&v) {
+                let key = (v, require_object);
+                if let Some(f) = self.cache.get(&key) {
                     return f.clone();
                 }
-                let facts = solve_extents(&self.defs, &[v], |inst| self.transfer(inst));
+                let facts = solve_extents(&self.defs, &[v], |inst| match self.transfer(inst) {
+                    // A missing object contributes no too-small allocation, but it
+                    // cannot establish capacity for a proof about every path.
+                    ExtentTransfer::Seed(ExtentFact::Bottom) if require_object => {
+                        ExtentTransfer::Seed(ExtentFact::Top)
+                    }
+                    other => other,
+                });
                 let f = facts.get(&v).cloned().unwrap_or(ExtentFact::Top);
-                self.cache.insert(v, f.clone());
+                self.cache.insert(key, f.clone());
                 f
             }
             LocalShape::Other => ExtentFact::Top,
@@ -2021,6 +2101,7 @@ pub(crate) fn findings_in_file(body: &BodyCfg, file: &BufferFile) -> Vec<CfgFind
     let syn = FnSyntax {
         body: fn_body,
         code,
+        literal_paths: false,
     };
     // A bound read from `strlen` or `wcslen` folds only with the string
     // length facts, which need the SSA form too.
@@ -2095,7 +2176,7 @@ pub(crate) fn findings_in_file(body: &BodyCfg, file: &BufferFile) -> Vec<CfgFind
     let Some(ssa) = super::go_values::lower_unpropagated(body) else {
         return Vec::new();
     };
-    let mut facts = BodyFacts::new(body, &ssa, fn_body, file);
+    let mut facts = BodyFacts::new(body, &ssa, fn_body, file, HashSet::new());
     let mut out = Vec::new();
     if !stores.is_empty() {
         let reachable = constant_index::reachable_writes(&facts);
@@ -2237,7 +2318,7 @@ fn check_call<'t>(facts: &mut BodyFacts<'_, 't, '_>, call: Node<'t>) -> Option<C
     }
     let node = facts.node_covering(call)?;
     let need = facts.eval_at(bound, node)?.as_size(&unit)?;
-    let cap = facts.extent_at(node, dest);
+    let cap = facts.extent_at(node, dest, false);
     if !cap.some_definition_too_small(&need) {
         return None;
     }
@@ -2297,7 +2378,7 @@ fn check_wide_string_copy<'t>(
     let count = prefix.checked_add(min_length(src)?)?.checked_add(1)?;
     let need = Size::exact(Unit::of_type("wchar_t"), count)?;
     let node = facts.node_covering(call)?;
-    let capacity = facts.extent_at(node, dest);
+    let capacity = facts.extent_at(node, dest, false);
     if !capacity.some_definition_too_small(&need) {
         return None;
     }
@@ -2633,7 +2714,7 @@ fn check_loop<'t>(
         let Some(need) = Size::new(elem, max.add(&IntervalFact::exact(1))) else {
             continue;
         };
-        let cap = facts.extent_at(node, base);
+        let cap = facts.extent_at(node, base, false);
         if !cap.some_definition_too_small(&need) {
             continue;
         }
@@ -2788,6 +2869,7 @@ pub fn fixed_local_format(body: &BodyCfg, root: Node, code: &[u8], lang: Lang, c
     copy_fits(body, root, code, lang, copy, CopyUse::Format(*format))
 }
 
+#[derive(Clone, Copy)]
 enum CopyUse<'t> {
     Copy,
     Append,
@@ -2815,6 +2897,96 @@ pub fn string_copy_fits(
     copy_fits(body, root, code, lang, call, operation)
 }
 
+/// Project both the length pass and SSA extents onto the same feasible edges.
+fn literal_copy_branches(
+    body: &BodyCfg,
+    syn: &FnSyntax,
+    lang: Lang,
+) -> Option<(BodyCfg, HashSet<usize>)> {
+    use petgraph::visit::EdgeRef;
+
+    let mut skip = HashSet::new();
+    let mut inactive_arms = HashSet::new();
+    for node in body.graph.node_indices() {
+        let info = &body.graph[node];
+        let Some(arms) = info.if_arms.as_ref() else {
+            continue;
+        };
+        let (start, end) = info.ast.span;
+        let Some(statement) = syn
+            .body
+            .named_descendant_for_byte_range(start, end)
+            .filter(|s| s.kind() == "if_statement" && s.byte_range() == (start..end))
+        else {
+            continue;
+        };
+        let Some(taken) = statement
+            .child_by_field_name("condition")
+            .and_then(|c| syn.literal_condition(c, lang))
+        else {
+            continue;
+        };
+        // An empty explicit arm can leave the guard itself on the frontier.
+        // Its outgoing edge to the continuation then belongs to that arm.
+        if arms.then_start >= arms.else_start || arms.else_start >= arms.end {
+            continue;
+        }
+        let inactive = if taken {
+            arms.else_start..arms.end
+        } else {
+            arms.then_start..arms.else_start
+        };
+        for edge in body.graph.edges(node) {
+            // Lowering emits a sequential edge alongside the named branch edge.
+            if inactive.contains(&(edge.target().index() as u32)) {
+                skip.insert(edge.id());
+            }
+        }
+        if let Some(arm) =
+            statement.child_by_field_name(if taken { "alternative" } else { "consequence" })
+        {
+            inactive_arms.insert(arm.id());
+        }
+    }
+    if skip.is_empty() {
+        return None;
+    }
+    // A switch label can enter an if arm without evaluating its condition.
+    // A conditional directive can remove a statement present in the syntax.
+    let mut pending = vec![syn.body];
+    while let Some(n) = pending.pop() {
+        // Array aliases may pass through pointer casts. A conversion through
+        // an integer can truncate the address before it is cast back.
+        if n.kind() == "cast_expression"
+            && !n
+                .child_by_field_name("type")
+                .and_then(|ty| ty.child_by_field_name("declarator"))
+                .is_some_and(|d| d.kind() == "abstract_pointer_declarator")
+        {
+            return None;
+        }
+        if matches!(
+            n.kind(),
+            "case_statement" | "goto_statement" | "gnu_asm_expression" | "seh_try_statement"
+        ) || n.kind().starts_with("preproc_")
+            || n.is_error()
+        {
+            return None;
+        }
+        pending.extend(n.named_children(&mut n.walk()));
+    }
+    let mut graph = body.graph.clone();
+    graph.retain_edges(|_, edge| !skip.contains(&edge));
+    Some((
+        BodyCfg {
+            graph,
+            meta: body.meta.clone(),
+            entry: body.entry,
+        },
+        inactive_arms,
+    ))
+}
+
 fn copy_fits<'t>(
     body: &BodyCfg,
     root: Node<'t>,
@@ -2836,6 +3008,7 @@ fn copy_fits<'t>(
     let syn = FnSyntax {
         body: fn_body,
         code,
+        literal_paths: false,
     };
     let local = |e: Node| {
         let e = strip(e);
@@ -2847,16 +3020,46 @@ fn copy_fits<'t>(
     if !local(dst) || !gotos_are_trivial(fn_body, code) {
         return false;
     }
-    let Some(ssa) = super::go_values::lower_unpropagated(body) else {
-        return false;
-    };
-    // A branch folded on a variable's value drops the definitions on the
-    // other side, and the proof needs every definition.
-    if !super::go_values::branches_folded_on_literals_only(&body.graph, &ssa) {
+    let file = BufferFile::new(root, code, lang);
+    if let Some(ssa) = super::go_values::lower_unpropagated(body)
+        && super::go_values::branches_folded_on_literals_only(&body.graph, &ssa)
+    {
+        let mut facts = BodyFacts::new(body, &ssa, fn_body, &file, HashSet::new());
+        if copy_fits_on_paths(&mut facts, call, dst, src, operation) {
+            return true;
+        }
+    }
+    if matches!(operation, CopyUse::Format(_)) {
         return false;
     }
-    let file = BufferFile::new(root, code, lang);
-    let mut facts = BodyFacts::new(body, &ssa, fn_body, &file);
+    let Some((body, inactive)) = literal_copy_branches(body, &syn, lang) else {
+        return false;
+    };
+    // Only the edges proved infeasible in the C source may lose definitions.
+    let Ok(ssa) = crate::ssa::lower_to_ssa_with_params(
+        &body.graph,
+        body.entry,
+        body.meta.name.as_deref(),
+        body.meta.parent_body_id.is_none(),
+        &body.meta.params,
+    ) else {
+        return false;
+    };
+    let mut facts = BodyFacts::new(&body, &ssa, fn_body, &file, inactive);
+    facts.syn.literal_paths = true;
+    !facts.lengths.macro_can_precede(root, fn_body, call)
+        && copy_fits_on_paths(&mut facts, call, dst, src, operation)
+}
+
+fn copy_fits_on_paths<'t>(
+    facts: &mut BodyFacts<'_, 't, '_>,
+    call: Node<'t>,
+    dst: Node<'t>,
+    src: Node<'t>,
+    operation: CopyUse<'t>,
+) -> bool {
+    let root = facts.root;
+    let strict = facts.syn.literal_paths;
     let Some(node) = facts.node_covering(call) else {
         return false;
     };
@@ -2864,21 +3067,39 @@ fn copy_fits<'t>(
         Some((len, true)) => len.hi,
         _ => None,
     };
-    if callee_name(call, code).is_some_and(|name| facts.lengths.redefined(root, call, name)) {
+    if callee_name(call, facts.syn.code)
+        .is_some_and(|name| facts.lengths.redefined(root, call, name))
+    {
         return false;
     }
     let src_len = match facts.lengths.literal_len(facts.scope(), src, Width::Narrow) {
         Some(n) => Some(n),
-        None => proven(facts.string_length(src, Width::Narrow)),
+        None => {
+            let len = proven(facts.string_length(src, Width::Narrow));
+            if strict {
+                let Some(occupied) = len.and_then(|n| Size::exact(Unit::Byte, n.checked_add(1)?))
+                else {
+                    return false;
+                };
+                if !facts.lengths.distinct_objects(facts.scope(), src, dst)
+                    || !facts
+                        .extent_at(node, src, true)
+                        .every_definition_holds(&occupied)
+                {
+                    return false;
+                }
+            }
+            len
+        }
     };
     if let CopyUse::Format(format) = operation {
         // The length pass follows the local object through aliases and stops
         // recording writes once the object escapes. Both reads must see one
         // complete narrow string in an ordinary free function.
-        let Some(function) = fn_body.parent() else {
+        let Some(function) = facts.syn.body.parent() else {
             return false;
         };
-        if lang == Lang::Cpp
+        if facts.hidden.lang == Lang::Cpp
             && !(function.parent() == Some(root)
                 && function
                     .child_by_field_name("declarator")
@@ -2898,8 +3119,16 @@ fn copy_fits<'t>(
             return false;
         }
     }
+    let dst_state = if strict || matches!(operation, CopyUse::Append) {
+        facts.string_length(dst, Width::Narrow)
+    } else {
+        None
+    };
+    if strict && !matches!(dst_state, Some(LengthFact::Known { .. })) {
+        return false;
+    }
     let dst_len = if matches!(operation, CopyUse::Append) {
-        proven(facts.string_length(dst, Width::Narrow))
+        proven(dst_state)
     } else {
         Some(0)
     };
@@ -2912,7 +3141,9 @@ fn copy_fits<'t>(
     let Some(need) = Size::exact(Unit::Byte, need) else {
         return false;
     };
-    facts.extent_at(node, dst).every_definition_holds(&need)
+    facts
+        .extent_at(node, dst, strict)
+        .every_definition_holds(&need)
 }
 
 #[cfg(test)]

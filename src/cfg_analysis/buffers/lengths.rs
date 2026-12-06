@@ -152,6 +152,7 @@ struct Event<'t> {
 
 /// The solved pass of one object.
 struct Solved<'t> {
+    object: Node<'t>,
     width: Width,
     /// Effects by CFG node, in evaluation order.
     events: HashMap<NodeIndex, Vec<Event<'t>>>,
@@ -200,6 +201,8 @@ pub(super) struct FileNames<'t, 'c> {
 
 /// String length facts of one function body, solved per object on demand.
 pub(super) struct Lengths<'a, 't, 'c> {
+    /// AST roots of if arms excluded from the CFG used for this proof.
+    pub(super) inactive: HashSet<usize>,
     code: &'c [u8],
     /// The body has a lambda, which can capture any local by reference.
     has_lambda: bool,
@@ -379,6 +382,7 @@ impl<'a, 't, 'c> Lengths<'a, 't, 'c> {
         body: Node<'t>,
         code: &'c [u8],
         macros: &'a OnceCell<FileNames<'t, 'c>>,
+        inactive: HashSet<usize>,
     ) -> Self {
         let mut has_lambda = false;
         let mut stack = vec![body];
@@ -391,6 +395,7 @@ impl<'a, 't, 'c> Lengths<'a, 't, 'c> {
             stack.extend(n.named_children(&mut cursor));
         }
         Lengths {
+            inactive,
             code,
             has_lambda,
             idents: OnceCell::new(),
@@ -411,6 +416,9 @@ impl<'a, 't, 'c> Lengths<'a, 't, 'c> {
             let mut out: HashMap<&'c str, Vec<Node<'t>>> = HashMap::new();
             let mut stack = vec![body];
             while let Some(n) = stack.pop() {
+                if self.inactive.contains(&n.id()) {
+                    continue;
+                }
                 if n.kind() == "identifier" {
                     out.entry(self.text(n)).or_default().push(n);
                 }
@@ -665,6 +673,14 @@ impl<'a, 't, 'c> Lengths<'a, 't, 'c> {
         if solved.width != width {
             return None;
         }
+        if sc.syn.literal_paths
+            && matches!(solved.object.kind(), "init_declarator" | "array_declarator")
+        {
+            let block = solved.object.parent()?.parent()?;
+            if block.kind() != "compound_statement" || !is_ancestor(block, e) {
+                return None;
+            }
+        }
         let node = node_covering(sc.cfg, e)?;
         let mut state = solved.entry.get(node.index())?.clone();
         for ev in solved.events.get(&node).map_or(&[][..], Vec::as_slice) {
@@ -677,6 +693,22 @@ impl<'a, 't, 'c> Lengths<'a, 't, 'c> {
             }
         }
         Some(state)
+    }
+
+    /// Each solved alias class has exactly one array or allocation.
+    pub(super) fn distinct_objects(
+        &self,
+        sc: Scope<'_, 't, 'c>,
+        left: Node<'t>,
+        right: Node<'t>,
+    ) -> bool {
+        let object = |arg: Node<'t>| {
+            let id = strip(arg);
+            self.solve(sc, sc.syn.lookup(self.text(id), id)?)
+        };
+        object(left)
+            .zip(object(right))
+            .is_some_and(|(a, b)| !Rc::ptr_eq(&a, &b))
     }
 
     fn solve(&self, sc: Scope<'_, 't, 'c>, decl: LocalDecl<'t>) -> Option<Rc<Solved<'t>>> {
@@ -956,7 +988,14 @@ impl<'a, 't, 'c> Lengths<'a, 't, 'c> {
             return Role::Read;
         }
         if name == "free" {
-            return Role::Effect(call, Effect::Kill);
+            // A proof that relies on the object's lifetime cannot restore it
+            // with a subsequent write.
+            let effect = if sc.syn.literal_paths {
+                Effect::Escape
+            } else {
+                Effect::Kill
+            };
+            return Role::Effect(call, effect);
         }
         match writes_arg(name) {
             Some(w) if w == pos => {
@@ -1301,6 +1340,7 @@ impl<'a, 't, 'c> Lengths<'a, 't, 'c> {
         Some((
             keys,
             Solved {
+                object: roots[0],
                 width,
                 events,
                 entry,

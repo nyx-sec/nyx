@@ -110,14 +110,7 @@ fn truth<'t>(facts: &BodyFacts<'_, 't, '_>, node: Node<'t>, budget: &mut usize) 
         "<" | "<=" | ">" | ">=" | "==" | "!=" => {
             let a = offsets::constant(facts, left, budget)?;
             let b = offsets::constant(facts, right, budget)?;
-            Some(match op {
-                "<" => a < b,
-                "<=" => a <= b,
-                ">" => a > b,
-                ">=" => a >= b,
-                "==" => a == b,
-                _ => a != b,
-            })
+            compare_integers(op, a, b)
         }
         _ => offsets::constant(facts, node, budget).map(|x| x != 0),
     }
