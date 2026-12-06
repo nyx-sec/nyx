@@ -104,6 +104,11 @@ impl<'a> ParsedFile<'a> {
                 .as_ref()
                 .is_some_and(|graph| graph.emits_decorator_metadata(source.path));
         let _decorator_metadata = crate::cfg::DecoratorMetadataScope::enter(decorator_metadata);
+        #[cfg(not(feature = "dynamic"))]
+        let _flask_registrations = crate::cfg::FlaskRegistrationScope::enter(
+            cfg.flask_registrations.as_deref(),
+            source.path,
+        );
         let _http_request_scope =
             crate::cfg::JsHttpRequestScope::enter(cfg.js_http_contracts.as_deref(), source.path);
         // Included files inherit their caller's traits. An external crate or Cargo

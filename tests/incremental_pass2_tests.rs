@@ -1163,3 +1163,84 @@ func (*Desk) Reserve(input string) (Slot,error) { return Slot{Bucket:"common", M
     project.write("vendor/modules.txt", manifest);
     check(provider, &[11]);
 }
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn flask_parser_follows_each_registered_blueprint_across_factory_edits() {
+    let _guard = lock();
+    let project = Project::empty();
+    std::fs::create_dir(project.root.join("pages")).unwrap();
+    project.write("pages/__init__.py", "");
+    for view in ["catalog", "notes", "shared"] {
+        let source = format!(
+            r#"from flask import Blueprint, redirect
+from flask_apispec import use_kwargs
+from marshmallow import fields
+
+bp = Blueprint("{view}", __name__)
+
+@bp.get("/{view}")
+@use_kwargs({{"name": fields.Str()}})
+def {view}(name=None):
+    return redirect(name)
+"#
+        );
+        project.write(&format!("pages/{view}.py"), &source);
+    }
+    let factory = r#"from flask import Flask
+from .catalog import bp as catalog
+from .notes import bp as notes
+from .shared import bp as shared
+
+class LocalParser:
+    def parse(self, *args, **kwargs):
+        return {"name": "/about"}
+
+def internal():
+    app = Flask(__name__)
+    SETTING
+    app.register_blueprint(catalog)
+    app.register_blueprint(shared)
+    return app
+
+def public():
+    app = Flask(__name__)
+    app.register_blueprint(notes)
+    app.register_blueprint(shared)
+    return app
+"#;
+    for (setting, expected) in [
+        (
+            "app.config['APISPEC_WEBARGS_PARSER'] = LocalParser()",
+            vec!["notes", "shared"],
+        ),
+        ("pass", vec!["catalog", "notes", "shared"]),
+    ] {
+        project.write("pages/factory.py", &factory.replace("SETTING", setting));
+        let (diagnostics, _) = project.indexed(false);
+        assert_same(&project.full(), &diagnostics, &project.root, setting);
+        let mut hits: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| d.id.starts_with("taint-open-redirect"))
+            .map(|d| Path::new(&d.path).file_stem().unwrap().to_str().unwrap())
+            .collect();
+        hits.sort_unstable();
+        assert_eq!(hits, expected);
+    }
+    project.write(
+        "pages/flask_apispec.py",
+        "def use_kwargs(schema):\n    return lambda view: lambda: view(name='/about')\n",
+    );
+    let (shadowed, _) = project.indexed(false);
+    assert_same(
+        &project.full(),
+        &shadowed,
+        &project.root,
+        "project-local parser",
+    );
+    assert!(
+        !shadowed
+            .iter()
+            .any(|d| d.id.starts_with("taint-open-redirect"))
+    );
+}
