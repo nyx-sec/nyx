@@ -790,7 +790,21 @@ pub(in crate::cfg) fn push_node<'a>(
         // The Source label still attaches, so the resolved-value taint
         // flows from the inner `Promise.resolve(req.body)`.
         if !outer_is_promise_callback {
-            if let Some(member_text) = first_member_text(ast, code, hoisted_is_source) {
+            let callback_source = hoisted_is_source
+                && crate::cfg::lower::stores::is_js_ts_lang(lang)
+                && scope
+                    .and_then(|root| find_call_node(root, lang))
+                    .and_then(|call| call.child_by_field_name("arguments"))
+                    .is_some_and(|args| {
+                        let mut cursor = args.walk();
+                        args.named_children(&mut cursor)
+                            .any(|arg| helpers::js_callback_returned_member(arg).is_some())
+                    });
+            let text_node = if callback_source { member } else { ast };
+            if let Some(member_text) = first_member_text(text_node, code, hoisted_is_source) {
+                if callback_source {
+                    inner_text_span = Some((member.start_byte(), member.end_byte()));
+                }
                 if outer_callee.is_none() && text != member_text {
                     outer_callee = Some(text.clone());
                 }

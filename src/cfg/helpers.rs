@@ -1081,6 +1081,20 @@ pub(super) fn first_member_label_with_node<'a>(
     code: &[u8],
     extra_labels: Option<&[crate::labels::RuntimeLabelRule]>,
 ) -> Option<(DataLabel, Node<'a>)> {
+    let own_args = crate::cfg::lower::stores::is_js_ts_lang(lang)
+        .then(|| crate::cfg::literals::find_call_node(n, lang))
+        .flatten()
+        .and_then(|call| call.child_by_field_name("arguments"));
+    first_member_label_at(n, lang, code, extra_labels, own_args)
+}
+
+fn first_member_label_at<'a>(
+    n: Node<'a>,
+    lang: &str,
+    code: &[u8],
+    extra_labels: Option<&[crate::labels::RuntimeLabelRule]>,
+    own_args: Option<Node<'a>>,
+) -> Option<(DataLabel, Node<'a>)> {
     match n.fkind() {
         "member_expression" | "attribute" | "selector_expression" => {
             if let Some(full) = member_expr_text_full(n, code) {
@@ -1126,7 +1140,7 @@ pub(super) fn first_member_label_with_node<'a>(
             // v`) is not this operation, so as for a subscript read below only
             // a Source on the object carries over.
             if let Some(obj) = read_accessor_object(n, code) {
-                return first_member_label_with_node(obj, lang, code, extra_labels)
+                return first_member_label_at(obj, lang, code, extra_labels, own_args)
                     .filter(|(label, _)| matches!(label, DataLabel::Source(_)));
             }
         }
@@ -1157,7 +1171,7 @@ pub(super) fn first_member_label_with_node<'a>(
                 // keep the same Source-only restriction as above by passing
                 // through the dedicated source-only walker.
                 if let Some(source @ (DataLabel::Source(_), _)) =
-                    first_member_label_with_node(obj, lang, code, extra_labels)
+                    first_member_label_at(obj, lang, code, extra_labels, own_args)
                 {
                     return Some(source);
                 }
@@ -1184,7 +1198,42 @@ pub(super) fn first_member_label_with_node<'a>(
     // the caps of every source seen.
     let mut partial: Option<(Cap, Node)> = None;
     for child in n.children(&mut cursor) {
-        let label = first_member_label_with_node(child, lang, code, extra_labels);
+        let label = first_member_label_at(child, lang, code, extra_labels, own_args);
+        if n.fkind() == "arguments"
+            && crate::cfg::lower::stores::is_js_ts_lang(lang)
+            && lookup_node(lang, unwrap_ts_expression_wrappers(child)) == Kind::Function
+        {
+            // Discard a returned member only when the wrapper returns an
+            // independent value. An opaque wrapper may invoke the callback.
+            // Its sink also matters unless all classified calls use literals.
+            match label {
+                Some((DataLabel::Source(_), member))
+                    if own_args == Some(n)
+                        && js_callback_returned_member(child) == Some(member)
+                        && js_callback_value_is_discarded(n, child, code) =>
+                {
+                    continue;
+                }
+                // A direct callback belongs to this call. Keep its sink
+                // provenance, including payload positions and literal values.
+                Some((DataLabel::Sink(_), _))
+                    if own_args != Some(n)
+                        && nested_member_sink_calls(child, lang, code, extra_labels)
+                            .is_some_and(|calls| {
+                                !calls.is_empty()
+                                    && calls.into_iter().all(|call| {
+                                        crate::cfg::lower::calls::compute_hoisted_sink(
+                                            call, lang, code,
+                                        )
+                                        .is_constant()
+                                    })
+                            }) =>
+                {
+                    continue;
+                }
+                _ => {}
+            }
+        }
         if assign_target == Some(child.id()) && !matches!(label, Some((DataLabel::Sink(_), _))) {
             continue;
         }
@@ -2327,6 +2376,140 @@ pub(super) fn single_binding_name_value(ast: Node) -> Option<(Node, Node)> {
         }
         _ => None,
     }
+}
+
+/// A stable local wrapper can return a literal or a different actual argument.
+/// An opaque call can return its callback's value through another function.
+fn js_callback_value_is_discarded(args: Node, callback: Node, code: &[u8]) -> bool {
+    use crate::cfg::js_host_guard::{descendants, stable_builtins_except};
+
+    let Some(callee) = args
+        .parent()
+        .and_then(|call| call.child_by_field_name("function"))
+    else {
+        return false;
+    };
+    let Some(name) = (callee.fkind() == "identifier")
+        .then(|| node_str(callee, code))
+        .flatten()
+    else {
+        return false;
+    };
+    let root = std::iter::successors(Some(callee), |n| n.parent())
+        .last()
+        .unwrap_or(callee);
+    let mut cursor = root.walk();
+    let Some(def) = root.named_children(&mut cursor).find(|n| {
+        n.fkind() == "function_declaration"
+            && n.child_by_field_name("name")
+                .and_then(|id| node_str(id, code))
+                == Some(name)
+    }) else {
+        return false;
+    };
+    let Some(body) = def.child_by_field_name("body") else {
+        return false;
+    };
+    let mut returns = descendants(body).filter(|n| n.fkind() == "return_statement");
+    let Some(ret) = returns.next() else {
+        return false;
+    };
+    if ret.parent() != Some(body) || returns.next().is_some() {
+        return false;
+    }
+    let mut cursor = ret.walk();
+    let Some(value) = ret.named_children(&mut cursor).find(|n| !n.is_extra()) else {
+        return false;
+    };
+    let value = unwrap_ts_expression_wrappers(value);
+    let independent = match value.fkind() {
+        "string" | "number" | "true" | "false" | "null" => true,
+        "identifier"
+            if body
+                .named_children(&mut body.walk())
+                .filter(|n| !n.is_extra())
+                .count()
+                == 1 =>
+        {
+            let Some(params) = def.child_by_field_name("parameters") else {
+                return false;
+            };
+            let mut pos = None;
+            for (i, param) in params
+                .named_children(&mut params.walk())
+                .filter(|n| !n.is_extra())
+                .enumerate()
+            {
+                if param.child_by_field_name("value").is_some()
+                    || param.child_by_field_name("decorator").is_some()
+                {
+                    return false;
+                }
+                let param = param.child_by_field_name("pattern").unwrap_or(param);
+                if param.fkind() != "identifier" {
+                    return false;
+                }
+                if node_str(param, code) == node_str(value, code) && pos.replace(i).is_some() {
+                    return false;
+                }
+            }
+            let mut cursor = args.walk();
+            let operands: SmallVec<[Node; 4]> = args
+                .named_children(&mut cursor)
+                .filter(|n| !n.is_extra())
+                .collect();
+            !operands.iter().any(|n| n.fkind() == "spread_element")
+                && pos
+                    .and_then(|i| operands.get(i))
+                    .is_some_and(|arg| *arg != callback)
+        }
+        _ => false,
+    };
+    independent
+        && !root.has_error()
+        && stable_builtins_except(root, code, |_| false)
+        && descendants(root)
+            .filter(|n| {
+                matches!(
+                    n.fkind(),
+                    "identifier"
+                        | "shorthand_property_identifier"
+                        | "shorthand_property_identifier_pattern"
+                ) && node_str(*n, code) == Some(name)
+            })
+            .all(|n| {
+                def.child_by_field_name("name") == Some(n)
+                    || n.parent().is_some_and(|p| {
+                        p.fkind() == "call_expression"
+                            && p.child_by_field_name("function") == Some(n)
+                    })
+            })
+}
+
+/// A callback that returns one member directly, with or without an explicit return.
+pub(super) fn js_callback_returned_member(callback: Node) -> Option<Node> {
+    let callback = unwrap_ts_expression_wrappers(callback);
+    if !matches!(callback.fkind(), "arrow_function" | "function_expression") {
+        return None;
+    }
+    let body = callback.child_by_field_name("body")?;
+    let value = if body.fkind() == "statement_block" {
+        let mut cursor = body.walk();
+        let mut statements = body
+            .named_children(&mut cursor)
+            .filter(|node| !node.is_extra());
+        let ret = statements.next()?;
+        if ret.fkind() != "return_statement" || statements.next().is_some() {
+            return None;
+        }
+        let mut cursor = ret.walk();
+        ret.named_children(&mut cursor)
+            .find(|node| !node.is_extra())?
+    } else {
+        body
+    };
+    let value = unwrap_ts_expression_wrappers(value);
+    (value.fkind() == "member_expression").then_some(value)
 }
 
 /// Strip JavaScript parentheses and TypeScript type-only wrappers.
