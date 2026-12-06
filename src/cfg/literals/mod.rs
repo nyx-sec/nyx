@@ -54,7 +54,7 @@ pub(super) use javascript_args::{
     js_arg_is_structured_condition,
 };
 pub(in crate::cfg) use js_string_values::{
-    is_unshadowed_string, js_has_single_read, js_known_string_receiver,
+    is_unshadowed_string, js_binding_reads_match, js_has_single_read, js_known_string_receiver,
 };
 pub(super) use named_args::{
     extract_const_keyword_arg, extract_kwargs, extract_object_arg_property,

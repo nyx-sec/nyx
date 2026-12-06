@@ -167,6 +167,37 @@ class Unrelated {
 }
 
 #[test]
+fn nest_fallback_uses_only_values_emitted_in_the_html_body() {
+    let source = r#"import { Controller, Get, Header, HttpCode, Query, Req, Res, StreamableFile, UseInterceptors } from '@nestjs/common';
+import { Buffer } from 'node:buffer';
+class Fixed { intercept() { return 'constant'; } }
+@Controller() class Page {
+    @Get() @Header('Content-Type','text/html') explicit(@Query('q') text: string) { return text || 'none'; } // html sink
+    @Get() @Header('Content-Type','text/html') @HttpCode(204) noBody(@Query('q') text: string) { return `Page ${text || 'none'}`; }
+    @Get() @Header('Content-Type','text/html') @Header('Content-Disposition','attachment') download(@Query('q') text: string) { return `Page ${text || 'none'}`; }
+    @Get() @Header('Content-Type','text/html') @UseInterceptors(Fixed) wrapped(@Query('q') text: string) { return `Page ${text || 'none'}`; }
+    @Get() @HttpCode(304) noStream(@Query('q') text: string) { return new StreamableFile(Buffer.from(text ?? 'none'), {type:'text/html'}); }
+    @Get() @Header('Content-Type','text/html') managed(@Query('q') text: string, @Res({passthrough:true}) response: any) { return `${response.type('text/plain') && ''}${text || 'none'}`; }
+    @Get() @Header('Content-Type','text/html') changed(@Query('q') text: string, @Req() request: any) { return `${request.res.type('text/plain') && ''}${text || 'none'}`; }
+    @Get() @Header('Content-Type','text/html') overwritten(@Query('q') text: string) { return { value: text ?? 'none', ['value']: 'ok' }; }
+    @Get() @Header('Content-Type','text/html') retained(@Query('q') text: string) { return { ['value']: 'ok', value: text ?? 'none' }; } // html sink
+    @Get() @Header('Content-Type','text/html') coerced(@Query('q') text: string) { return `Page ${{value: text ?? 'none'}}`; }
+    @Get() @Header('Content-Type','text/html') serialized(@Query('q') text: string) { return { value: text || 'none', toJSON() { return 'fixed'; } }; }
+    @Get() @Header('Content-Type','text/html') escapedLiteral(@Query('q') text: string) { return `Page ${text ?? '\u2026'}`; } // html sink
+    @Get() @Header('Content-Type','text/html') escapedWrite(@Query('q') text: string) { return `${((te\u0078t = 'fixed'), '')}${text || 'none'}`; }
+    @Get() @Header('Content-Type','text/html') initialized(@Query('q') text: string, _ = (text = 'fixed')) { return `${text || 'none'}`; }
+    @Get() @Header('Content-Type','text/html') recordString(@Query() query: object) { return `Page ${query || 'none'}`; }
+    @Get() @Header('Content-Type','text/html') recordFields(@Query() query: object) { return { data: query || 'none' }; } // html sink
+    @Get() @Header('Content-Type','text/html') status(@Query('q') text: string, @Res({passthrough:true}) response: any) { return `Status ${response.statusCode}: ${text || 'none'}`; } // html sink
+    @Get() @Header('Content-Type','text/html') path(@Query('q') text: string, @Req() request: any) { return `${request.path ? 'Path' : 'Page'}: ${text ?? 'none'}`; } // html sink
+    @Get() @Header('Content-Type','text/html') empty(@Query('q') text: string, @Res({passthrough:true}) response: any) { return `${(response.statusCode = 204)}${text ?? 'none'}`; }
+    @Get() @Header('Content-Type','text/html') defaultHeader(@Query('q') text: string, @Req() request: any, _ = request.res.type('text/plain')) { return `Page ${text ?? 'none'}`; }
+}
+"#;
+    assert_nest_sink_lines(source, Cap::HTML_ESCAPE, "// html sink");
+}
+
+#[test]
 fn nest_stream_checks_only_the_body_of_a_managed_html_response() {
     let source = r#"import { Controller, Get, Head, Header, Query, Res, StreamableFile as Reply } from '@nestjs/common';
 import { Buffer } from 'node:buffer';
@@ -428,6 +459,26 @@ fn nest_implicit_html_requires_a_managed_string_and_express_bootstrap() {
     }
     @Read() join(@Input('label') label: string) {
         return 'Page ' + label; // html sink
+    }
+    @Read() blank(@Input('label') label: string) {
+        return `Page ${label || 'unknown'}`; // html sink
+    }
+    @Read() missing(@Input('label') label: string) {
+        return `Page ${label ?? ('unknown')}`; // html sink
+    }
+    @Read() guarded(@Input('label') label: string) {
+        if (!label) return `Page ${label || 'unknown'}`;
+        return 'published';
+    }
+    @Read() early(@Input('label') label: string) {
+        if (label != null) return 'published';
+        return `Page ${label ?? 'unknown'}`;
+    }
+    @Read() fixedFirst(@Input('label') label: string) {
+        return `Page ${'published' || label}`;
+    }
+    @Read() predicate(@Input('label') label: string) {
+        return `Page ${(label === 'one') || 'unknown'}`;
     }
     @Read() conditional(@Input('label') label: string) {
         return label === 'other' ? 'Hello ' + label : 'Hi'; // html sink

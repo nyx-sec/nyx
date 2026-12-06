@@ -246,6 +246,73 @@ fn response_header(decorators: &[(&str, Node)], name: &str, code: &[u8]) -> Opti
     Some(value)
 }
 
+fn reads_http_metadata(binding: Node, request: bool, code: &[u8]) -> bool {
+    let Some(member) = binding.parent().filter(|node| {
+        node.fkind() == "member_expression" && node.child_by_field_name("object") == Some(binding)
+    }) else {
+        return false;
+    };
+    let scalars: &[&str] = if request {
+        &[
+            "path",
+            "url",
+            "originalUrl",
+            "baseUrl",
+            "method",
+            "protocol",
+            "hostname",
+            "ip",
+            "secure",
+            "xhr",
+        ]
+    } else {
+        &[
+            "statusCode",
+            "statusMessage",
+            "headersSent",
+            "writableEnded",
+        ]
+    };
+    member
+        .child_by_field_name("property")
+        .and_then(|key| node_str(key, code))
+        .is_some_and(|property| scalars.contains(&property))
+        && member.parent().is_some_and(|parent| {
+            matches!(
+                parent.fkind(),
+                "template_substitution"
+                    | "binary_expression"
+                    | "ternary_expression"
+                    | "arguments"
+                    | "return_statement"
+            )
+        })
+}
+
+fn response_binding_is_passive(
+    param: Node,
+    params: Node,
+    method: Node,
+    request: bool,
+    code: &[u8],
+) -> bool {
+    let (Some(binding), Some(body)) = (
+        param.child_by_field_name("pattern"),
+        method.child_by_field_name("body"),
+    ) else {
+        return false;
+    };
+    let mut cursor = params.walk();
+    let defaults = params
+        .named_children(&mut cursor)
+        .filter_map(|p| p.child_by_field_name("value"));
+    std::iter::once(body).chain(defaults).all(|scope| {
+        literals::js_binding_reads_match(binding, scope, code, |node| {
+            reads_http_metadata(node, request, code)
+        })
+    })
+}
+
 fn uses_managed_response(
     method: Node,
     route: &NestRoute<'_, '_>,
@@ -277,22 +344,18 @@ fn uses_managed_response(
                                 if name == "Next" {
                                     return true;
                                 }
-                                match name {
+                                let request = match name {
                                     "Res" | "Response" if !response_passthrough(call, code) => {
                                         return true;
                                     }
-                                    "Req" | "Request" if implicit_body => {}
-                                    "Res" | "Response" => {}
+                                    "Req" | "Request" if implicit_body => true,
+                                    "Res" | "Response" => false,
                                     _ => return false,
-                                }
+                                };
                                 // These bindings expose the response and can change its headers.
                                 check_headers
-                                    && !param.child_by_field_name("pattern").is_some_and(
-                                        |binding| {
-                                            method.child_by_field_name("body").is_some_and(|body| {
-                                                literals::js_has_single_read(binding, body, code)
-                                            })
-                                        },
+                                    && !response_binding_is_passive(
+                                        param, params, method, request, code,
                                     )
                             },
                         )
@@ -688,6 +751,78 @@ fn string_response_operand(node: Node) -> bool {
                 .any(string_response_operand))
 }
 
+// A JSON response serializes the last value assigned to each key. A custom
+// serializer or unknown key can replace that value or the object itself.
+fn serialized_field(pair: Node, object: Node, code: &[u8]) -> bool {
+    let key = |field: Node| match field.fkind() {
+        "shorthand_property_identifier" => node_str(field, code).filter(|s| !s.contains('\\')),
+        "pair" => field
+            .child_by_field_name("key")
+            .and_then(|key| crate::cfg::js_returned_records::property_name(key, code)),
+        _ => None,
+    };
+    let Some(name) = key(pair) else { return false };
+    object
+        .named_children(&mut object.walk())
+        .filter(|f| !f.is_extra())
+        .all(|field| {
+            key(field).is_some_and(|other| {
+                !matches!(other, "toJSON" | "__proto__")
+                    && (field.start_byte() <= pair.start_byte() || name != other)
+            })
+        })
+}
+
+// A fallback may make a response constant on the arm where its input is
+// absent. Only project the input out of an unconditional, straight-line
+// return where no other part of the expression reads or changes it.
+fn html_fallback_input<'t>(expr: Node<'t>, code: &[u8], object_fields: bool) -> Option<Node<'t>> {
+    let right = conditions::unwrap_parens(expr.child_by_field_name("right")?);
+    if right.fkind() != "string" {
+        return None;
+    }
+    let left = conditions::unwrap_parens(expr.child_by_field_name("left")?);
+    let mut ret = expr;
+    while ret.fkind() != "return_statement" {
+        let parent = ret.parent()?;
+        if parent.fkind() == "object" && !serialized_field(ret, parent, code) {
+            return None;
+        }
+        ret = parent;
+    }
+    let body = ret.parent()?;
+    let method = body.parent()?;
+    let route = controller_route(method, code)?;
+    if !route.decorators.iter().any(|(name, _)| *name == "Redirect")
+        && !uses_managed_response(method, &route, true, true, code)
+    {
+        return None;
+    }
+    if !object_fields
+        && input_binding(left, code).is_some_and(|(_, _, role, call)| {
+            matches!(role, "Param" | "Headers" | "Query")
+                && call
+                    .child_by_field_name("arguments")
+                    .is_some_and(|args| args.named_children(&mut args.walk()).all(|n| n.is_extra()))
+        })
+    {
+        // Coercing the whole request record to text does not emit its fields.
+        return None;
+    }
+    let params = method.child_by_field_name("parameters")?;
+    let first = body
+        .named_children(&mut body.walk())
+        .find(|n| !n.is_extra());
+    (first == Some(ret)
+        && lower::sink_labels::runs_unconditionally(ret, expr)
+        && params
+            .named_children(&mut params.walk())
+            .filter_map(|p| p.child_by_field_name("value"))
+            .all(|value| literals::js_has_single_read(left, value, code))
+        && literals::js_has_single_read(left, ret, code))
+    .then_some(left)
+}
+
 fn collect_html_uses(expr: Node, code: &[u8], out: &mut Vec<String>, object_fields: bool) {
     match expr.fkind() {
         "identifier" | "shorthand_property_identifier" => out.extend(text_of(expr, code)),
@@ -695,11 +830,20 @@ fn collect_html_uses(expr: Node, code: &[u8], out: &mut Vec<String>, object_fiel
         "binary_expression"
             if expr
                 .child_by_field_name("operator")
+                .is_some_and(|op| matches!(op.fkind(), "||" | "??")) =>
+        {
+            if let Some(input) = html_fallback_input(expr, code, object_fields) {
+                out.extend(text_of(input, code));
+            }
+        }
+        "binary_expression"
+            if expr
+                .child_by_field_name("operator")
                 .is_some_and(|op| op.fkind() == "+") =>
         {
             for side in ["left", "right"] {
                 if let Some(operand) = expr.child_by_field_name(side) {
-                    collect_html_uses(operand, code, out, object_fields);
+                    collect_html_uses(operand, code, out, false);
                 }
             }
         }
@@ -717,6 +861,7 @@ fn collect_html_uses(expr: Node, code: &[u8], out: &mut Vec<String>, object_fiel
         | "object"
             if expr.fkind() != "object" || object_fields =>
         {
+            let object_fields = object_fields && expr.fkind() != "template_string";
             for child in expr.named_children(&mut expr.walk()) {
                 collect_html_uses(child, code, out, object_fields);
             }
@@ -748,12 +893,6 @@ fn html_response_payload<'t>(
     ) {
         return None;
     }
-    if stream {
-        return stream_html_payload(expr, route, content_type.as_deref(), code).map(|p| (p, true));
-    }
-    if let Some(content_type) = content_type {
-        return html_type(&content_type).then_some((expr, true));
-    }
     let has_body = !route.decorators.iter().any(|(name, _)| *name == "Sse")
         && route
             .decorators
@@ -766,13 +905,23 @@ fn html_response_payload<'t>(
                     .and_then(|s| s.parse::<u16>().ok())
                     .is_some_and(|s| (200..600).contains(&s) && !matches!(s, 204 | 205 | 304))
             });
+    if !has_body || has_response_interceptor(route, code) {
+        return None;
+    }
+    if stream {
+        return stream_html_payload(expr, route, content_type.as_deref(), code).map(|p| (p, false));
+    }
+    if response_header(&route.decorators, "content-disposition", code)?
+        .as_deref()
+        .is_some_and(|value| !inline_disposition(value))
+    {
+        return None;
+    }
+    if let Some(content_type) = content_type {
+        return html_type(&content_type).then_some((expr, true));
+    }
     (crate::cfg::js_http_context::nest_express(route.class.start_byte())
-        && has_body
-        && !has_response_interceptor(route, code)
-        && string_response(expr, method, code)
-        && response_header(&route.decorators, "content-disposition", code)?
-            .as_deref()
-            .is_none_or(inline_disposition))
+        && string_response(expr, method, code))
     .then_some((expr, false))
 }
 
