@@ -161,6 +161,24 @@ impl<'a> ParsedFile<'a> {
                 source.lang_slug,
             );
             if !bindings.is_empty() {
+                #[cfg(not(feature = "dynamic"))]
+                if matches!(source.lang_slug, "typescript" | "tsx")
+                    && bindings.iter().any(|b| {
+                        matches!(
+                            b.source_module.as_str(),
+                            "@nestjs/typeorm" | "@nestjs/common"
+                        )
+                    })
+                {
+                    crate::cfg::ts_repository::mark(
+                        &mut file_cfg.bodies,
+                        &source.tree,
+                        source.lang_slug,
+                        source.bytes,
+                        &bindings,
+                        graph.emits_provider_metadata(source.path),
+                    );
+                }
                 graph.record_imports_for_file(source.path.to_path_buf(), bindings.clone());
                 file_cfg.resolved_imports = bindings;
             }

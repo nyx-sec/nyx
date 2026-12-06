@@ -365,8 +365,9 @@ pub(super) const SCHEMA: &str = r#"
 /// * `14` (static-only builds), record credential getter and response roles on Rust methods.
 /// * `15` (static-only builds), refresh roles on conditionally defined Rust methods.
 /// * `16` (static-only builds), include successful responses without an HTTP body.
+/// * `17` (static-only builds), re-extract TypeScript constructor field and provider metadata.
 pub const SCHEMA_VERSION: &str = if cfg!(feature = "dynamic") {
     "11"
 } else {
-    "16"
+    "17"
 };

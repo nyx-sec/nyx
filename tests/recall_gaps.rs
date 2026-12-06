@@ -836,6 +836,23 @@ fn orm_builders() {
         );
     }
 
+    let injected = "sqli_nest_injected_repository.ts";
+    let sql_lines: std::collections::BTreeSet<_> = findings
+        .iter()
+        .filter(|f| {
+            f.path.ends_with(injected)
+                && f.evidence
+                    .as_ref()
+                    .is_some_and(|e| e.sink_caps & Cap::SQL_QUERY.bits() != 0)
+        })
+        .map(|f| f.line)
+        .collect();
+    if cfg!(feature = "dynamic") {
+        assert!(sql_lines.is_empty());
+    } else {
+        assert_eq!(sql_lines, std::collections::BTreeSet::from([10]));
+    }
+
     let negatives = [
         "sqli_typeorm_safe_parameterized.ts",
         "sqli_no_orm_import_safe.ts",
@@ -1753,4 +1770,129 @@ fn baseline_loads() {
         map.len(),
         distinct
     );
+}
+
+#[test]
+fn nest_query_uses_the_provider_registered_for_the_controller() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+    write(
+        "package.json",
+        r#"{"name":"record-catalog","dependencies":{"@nestjs/platform-express":"^11"}}"#,
+    );
+    let routes = r#"
+import { Controller, Get, Query, Inject as Bind } from '@nestjs/common';
+import { Archive as Catalog } from './store';
+@Controller() export class Pages {
+    constructor(private catalog: Catalog) {}
+    @Get() search(@Query('order') value = '') { return this.catalog.search(value); }
+}"#;
+    let store = r#"import { Injectable } from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
+import type { Repository } from 'typeorm';
+class Record {}
+@Injectable() export class Archive {
+    constructor(@InjectRepository(Record) private records: Repository<Record>) {}
+    search(key: string) {
+        return this.records.query("select title from records order by " + key);
+    }
+}
+const local = {query: () => []} as unknown as Repository<Record>;"#;
+    write("unrelated.ts", store);
+    let substituted = "Archive, {provide: Archive, useValue: {search: () => []}}";
+    let restored = "{provide: Archive, useValue: {search: () => []}}, Archive";
+    let other = "Archive, {provide: 'archive-label', useValue: 'open'}";
+    for (registered, import, before_query, active) in [
+        ("Archive", "import", "", true),
+        (substituted, "import", "", false),
+        (restored, "import", "", true),
+        (other, "import", "", true),
+        ("Archive", "import type", "", false),
+        ("Archive", "implicit without metadata", "", false),
+        ("Archive", "explicit without metadata", "", true),
+        ("Archive", "referenced decorator alias", "", false),
+        (
+            "Archive",
+            "import",
+            "const self = this; self.records = local;",
+            false,
+        ),
+        ("Archive", "import", "(this).records = local;", false),
+        (
+            "Archive",
+            "import",
+            "function configure(this: any) { this.records = local; } configure.call({});",
+            true,
+        ),
+    ] {
+        let metadata = !import.ends_with("without metadata");
+        write(
+            "tsconfig.json",
+            &format!(
+                r#"{{"compilerOptions":{{"experimentalDecorators":true,"emitDecoratorMetadata":{metadata}}}}}"#
+            ),
+        );
+        if import == "referenced decorator alias" {
+            write(
+                "tsconfig.json",
+                r#"{"files":[],"references":[{"path":"./app.json"}]}"#,
+            );
+            write(
+                "app.json",
+                r#"{"compilerOptions":{"experimentalDecorators":true,"emitDecoratorMetadata":true,"paths":{"@nestjs/typeorm":["./mock"]}},"include":["*.ts"]}"#,
+            );
+            write(
+                "mock.ts",
+                "export const InjectRepository = (_: unknown) => () => {};",
+            );
+        }
+        let routes = match import {
+            "import type" => routes.replace("import { Archive", "import type { Archive"),
+            "explicit without metadata" => {
+                routes.replace("constructor(private", "constructor(@Bind(Catalog) private")
+            }
+            _ => routes.to_owned(),
+        };
+        write("routes.ts", &routes);
+        write(
+            "store.ts",
+            &store.replace(
+                "return this.records",
+                &format!("{before_query} return this.records"),
+            ),
+        );
+        write(
+            "main.ts",
+            &format!(
+                r#"
+import {{Module}} from '@nestjs/common';
+import {{NestFactory}} from '@nestjs/core';
+import {{Archive}} from './store';
+import {{Pages}} from './routes';
+@Module({{controllers: [Pages], providers: [{registered}]}}) class Root {{}}
+NestFactory.create(Root);"#
+            ),
+        );
+        let findings =
+            common::scan_fixture_dir(dir.path(), nyx_scanner::utils::config::AnalysisMode::Full);
+        let sql_sources: std::collections::BTreeSet<_> = findings
+            .iter()
+            .filter(|f| {
+                f.evidence
+                    .as_ref()
+                    .is_some_and(|e| e.sink_caps & Cap::SQL_QUERY.bits() != 0)
+                    && f.id.starts_with("taint-unsanitised-flow")
+            })
+            .map(|f| (f.path.rsplit('/').next().unwrap(), f.line))
+            .collect();
+        let expected = if active && !cfg!(feature = "dynamic") {
+            std::collections::BTreeSet::from([("record-catalog::store.ts", 8)])
+        } else {
+            std::collections::BTreeSet::new()
+        };
+        assert_eq!(
+            sql_sources, expected,
+            "provider registration {registered}, binding {import}, write {before_query}"
+        );
+    }
 }

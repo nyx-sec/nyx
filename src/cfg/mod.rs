@@ -133,6 +133,8 @@ pub(crate) mod rust_spawn;
 mod rust_std_names;
 mod rust_string_mutation;
 pub mod safe_fields;
+#[cfg(not(feature = "dynamic"))]
+pub(crate) mod ts_repository;
 use blocks::{build_begin_rescue, build_switch, build_try, in_duplicate_finally_copy};
 use conditions::{
     build_condition_chain, build_ternary_diamond, classify_ternary_lhs,

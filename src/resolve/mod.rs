@@ -75,6 +75,72 @@ pub struct TsConfigPaths {
     pub paths: Vec<(GlobPattern, Vec<PathBuf>)>,
     #[serde(default)]
     emits_decorator_metadata: bool,
+    #[cfg(not(feature = "dynamic"))]
+    #[serde(default)]
+    referenced_metadata_project: Option<MetadataProject>,
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MetadataProject {
+    settings: Box<TsConfigPaths>,
+    directory: PathBuf,
+    files: Vec<String>,
+    include: Vec<String>,
+    exclude: Vec<String>,
+}
+
+#[cfg(not(feature = "dynamic"))]
+impl MetadataProject {
+    fn includes(&self, file: &Path) -> bool {
+        let Ok(relative) = file.strip_prefix(&self.directory) else {
+            return false;
+        };
+        if self.files.iter().any(|name| Path::new(name) == relative) {
+            return true;
+        }
+        let matches = |pattern: &String| {
+            let pattern = pattern.trim_start_matches("./");
+            relative.starts_with(pattern)
+                || glob::Pattern::new(pattern).is_ok_and(|glob| {
+                    glob.matches_path_with(
+                        relative,
+                        glob::MatchOptions {
+                            case_sensitive: true,
+                            require_literal_separator: true,
+                            ..Default::default()
+                        },
+                    )
+                })
+        };
+        self.include.iter().any(matches) && !self.exclude.iter().any(matches)
+    }
+}
+
+impl TsConfigPaths {
+    fn resolve_alias(&self, spec: &str) -> Option<PathBuf> {
+        for (pat, targets) in &self.paths {
+            let suffix = match (pat.has_wildcard, spec.strip_prefix(&pat.prefix)) {
+                (true, Some(rest)) => Some(rest),
+                (false, _) if spec == pat.prefix => Some(""),
+                _ => None,
+            };
+            let Some(suffix) = suffix else { continue };
+            for target in targets {
+                let candidate_str = if pat.has_wildcard {
+                    target.to_string_lossy().replace('*', suffix)
+                } else {
+                    target.to_string_lossy().into_owned()
+                };
+                let mut candidate = self.base_url.clone();
+                candidate.push(candidate_str);
+                if let Some(file) = resolve_file_or_index(&candidate) {
+                    return Some(file);
+                }
+            }
+        }
+        None
+    }
 }
 
 /// One per-file resolved import binding.
@@ -253,7 +319,23 @@ impl ModuleGraph {
     /// Check the nearest TypeScript configuration for explicit legacy
     /// decorator metadata emission, which Nest needs to resolve DTO classes.
     pub(crate) fn emits_decorator_metadata(&self, importer: &Path) -> bool {
+        self.nearest_tsconfig(&self.canon.canonical(importer))
+            .is_some_and(|config| config.emits_decorator_metadata)
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    pub(crate) fn emits_provider_metadata(&self, importer: &Path) -> bool {
         let importer = self.canon.canonical(importer);
+        self.nearest_tsconfig(&importer).is_some_and(|config| {
+            config.emits_decorator_metadata
+                || config
+                    .referenced_metadata_project
+                    .as_ref()
+                    .is_some_and(|p| p.settings.emits_decorator_metadata && p.includes(&importer))
+        })
+    }
+
+    fn nearest_tsconfig(&self, importer: &Path) -> Option<&TsConfigPaths> {
         self.tsconfigs
             .iter()
             .filter(|(path, _)| {
@@ -261,7 +343,7 @@ impl ModuleGraph {
                     && path.parent().is_some_and(|dir| importer.starts_with(dir))
             })
             .max_by_key(|(path, _)| path.components().count())
-            .is_some_and(|(_, config)| config.emits_decorator_metadata)
+            .map(|(_, config)| config)
     }
 
     /// Package metadata and aliases affect persisted imports and namespaces.
@@ -421,25 +503,16 @@ impl ModuleGraph {
         candidates.sort_by_key(|(p, _)| std::cmp::Reverse(p.as_os_str().len()));
 
         for (_, ts) in candidates {
-            for (pat, targets) in &ts.paths {
-                let suffix = match (pat.has_wildcard, spec.strip_prefix(&pat.prefix)) {
-                    (true, Some(rest)) => Some(rest),
-                    (false, _) if spec == pat.prefix => Some(""),
-                    _ => None,
-                };
-                let Some(suffix) = suffix else { continue };
-                for target in targets {
-                    let candidate_str = if pat.has_wildcard {
-                        target.to_string_lossy().replace('*', suffix)
-                    } else {
-                        target.to_string_lossy().into_owned()
-                    };
-                    let mut candidate = ts.base_url.clone();
-                    candidate.push(candidate_str);
-                    if let Some(file) = resolve_file_or_index(&candidate) {
-                        return Some(file);
-                    }
-                }
+            #[cfg(not(feature = "dynamic"))]
+            if let Some(project) = ts.referenced_metadata_project.as_ref()
+                && !project.settings.paths.is_empty()
+                && project.includes(&canonical_importer)
+                && let Some(file) = project.settings.resolve_alias(spec)
+            {
+                return Some(file);
+            }
+            if let Some(file) = ts.resolve_alias(spec) {
+                return Some(file);
             }
         }
         None
@@ -532,11 +605,19 @@ pub fn walk_js_top_level_imports(tree: &tree_sitter::Tree, code: &[u8]) -> Vec<R
 }
 
 pub(crate) fn walk_js_root_imports(root: tree_sitter::Node, code: &[u8]) -> Vec<RawJsImport> {
+    js_root_imports(root, code, true)
+}
+
+pub(crate) fn walk_js_runtime_imports(root: tree_sitter::Node, code: &[u8]) -> Vec<RawJsImport> {
+    js_root_imports(root, code, false)
+}
+
+fn js_root_imports(root: tree_sitter::Node, code: &[u8], include_types: bool) -> Vec<RawJsImport> {
     let mut out = Vec::new();
     let mut cursor = root.walk();
     for child in root.children(&mut cursor) {
         match child.kind() {
-            "import_statement" => walk_import_statement(child, code, &mut out),
+            "import_statement" => walk_import_statement(child, code, include_types, &mut out),
             "lexical_declaration" | "variable_declaration" => {
                 walk_require_decl(child, code, &mut out)
             }
@@ -546,7 +627,15 @@ pub(crate) fn walk_js_root_imports(root: tree_sitter::Node, code: &[u8]) -> Vec<
     out
 }
 
-fn walk_import_statement(node: tree_sitter::Node, code: &[u8], out: &mut Vec<RawJsImport>) {
+fn walk_import_statement(
+    node: tree_sitter::Node,
+    code: &[u8],
+    include_types: bool,
+    out: &mut Vec<RawJsImport>,
+) {
+    if !include_types && node.children(&mut node.walk()).any(|n| n.kind() == "type") {
+        return;
+    }
     let Some(source) = node.child_by_field_name("source") else {
         return;
     };
@@ -596,6 +685,13 @@ fn walk_import_statement(node: tree_sitter::Node, code: &[u8], out: &mut Vec<Raw
                     let mut c3 = part.walk();
                     for spec_node in part.children(&mut c3) {
                         if spec_node.kind() != "import_specifier" {
+                            continue;
+                        }
+                        if !include_types
+                            && spec_node
+                                .children(&mut spec_node.walk())
+                                .any(|n| n.kind() == "type")
+                        {
                             continue;
                         }
                         let original = spec_node
@@ -978,11 +1074,95 @@ fn exports_pattern_match(pat: &str, key: &str) -> Option<String> {
     Some(inner.to_string())
 }
 
+fn metadata_enabled(options: &serde_json::Value) -> bool {
+    ["experimentalDecorators", "emitDecoratorMetadata"]
+        .into_iter()
+        .all(|key| options.get(key).and_then(|value| value.as_bool()) == Some(true))
+}
+
+#[cfg(not(feature = "dynamic"))]
+fn referenced_metadata_project(path: &Path, config: &serde_json::Value) -> Option<MetadataProject> {
+    // A solution with no files delegates these inputs to its referenced project.
+    if !config.get("files")?.as_array()?.is_empty()
+        || config
+            .get("include")
+            .is_some_and(|v| v.as_array().is_none_or(|items| !items.is_empty()))
+    {
+        return None;
+    }
+    let [reference] = config.get("references")?.as_array()?.as_slice() else {
+        return None;
+    };
+    let directory = path.parent()?.canonicalize().ok()?;
+    let mut project = directory.join(reference.get("path")?.as_str()?);
+    if project.is_dir() {
+        project.push("tsconfig.json");
+    }
+    let project = project.canonicalize().ok()?;
+    if !project.starts_with(&directory)
+        || project == path
+        || !project.is_file()
+        || project.extension().is_none_or(|ext| ext != "json")
+    {
+        return None;
+    }
+    let config: serde_json::Value = parse_json_lenient(&std::fs::read(&project).ok()?).ok()?;
+    let opts = config.get("compilerOptions")?;
+    let strings = |key| -> Option<Vec<String>> {
+        let Some(value) = config.get(key) else {
+            return Some(Vec::new());
+        };
+        value
+            .as_array()?
+            .iter()
+            .map(|s| s.as_str().map(str::to_owned))
+            .collect()
+    };
+    let files = strings("files")?;
+    let include = strings("include")?;
+    let exclude = strings("exclude")?;
+    if !include.is_empty() && config.get("extends").is_some() && config.get("exclude").is_none() {
+        return None;
+    }
+    if include
+        .iter()
+        .chain(&exclude)
+        .any(|s| glob::Pattern::new(s).is_err())
+    {
+        return None;
+    }
+    Some(MetadataProject {
+        settings: Box::new(tsconfig_options(project.parent()?, opts)),
+        directory: project.parent()?.to_owned(),
+        files,
+        include,
+        exclude,
+    })
+}
+
 fn parse_tsconfig(path: &Path) -> Option<TsConfigPaths> {
     let bytes = std::fs::read(path).ok()?;
     let json: serde_json::Value = parse_json_lenient(&bytes).ok()?;
+    #[cfg(not(feature = "dynamic"))]
+    let referenced_metadata_project = referenced_metadata_project(path, &json);
+    #[cfg(not(feature = "dynamic"))]
+    let opts = json
+        .get("compilerOptions")
+        .unwrap_or(&serde_json::Value::Null);
+    #[cfg(feature = "dynamic")]
     let opts = json.get("compilerOptions")?;
-    let dir = path.parent()?.to_path_buf();
+    let mut settings = tsconfig_options(path.parent()?, opts);
+    settings.emits_decorator_metadata &=
+        path.file_name().is_some_and(|name| name == "tsconfig.json");
+    #[cfg(not(feature = "dynamic"))]
+    {
+        settings.referenced_metadata_project = referenced_metadata_project;
+    }
+    Some(settings)
+}
+
+fn tsconfig_options(directory: &Path, opts: &serde_json::Value) -> TsConfigPaths {
+    let dir = directory.to_path_buf();
     let base_url = match opts.get("baseUrl").and_then(|v| v.as_str()) {
         Some(rel) => dir.join(rel),
         None => dir,
@@ -1016,14 +1196,13 @@ fn parse_tsconfig(path: &Path) -> Option<TsConfigPaths> {
             ));
         }
     }
-    Some(TsConfigPaths {
+    TsConfigPaths {
         base_url,
         paths: paths_out,
-        emits_decorator_metadata: path.file_name().is_some_and(|name| name == "tsconfig.json")
-            && ["experimentalDecorators", "emitDecoratorMetadata"]
-                .into_iter()
-                .all(|key| opts.get(key).and_then(|value| value.as_bool()) == Some(true)),
-    })
+        emits_decorator_metadata: metadata_enabled(opts),
+        #[cfg(not(feature = "dynamic"))]
+        referenced_metadata_project: None,
+    }
 }
 
 fn parse_json_lenient(bytes: &[u8]) -> Result<serde_json::Value, serde_json::Error> {

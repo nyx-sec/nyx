@@ -47,6 +47,8 @@ pub(super) use destinations::{
     extract_destination_kwarg_pairs,
 };
 pub(super) use go_context::go_leading_arg_is_context;
+#[cfg(not(feature = "dynamic"))]
+pub(super) use javascript_args::js_local_initializer;
 pub(super) use javascript_args::{
     is_object_create_null_call, js_arg_is_prototype_object, js_arg_is_string_valued,
     js_arg_is_structured_condition,

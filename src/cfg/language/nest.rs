@@ -32,7 +32,7 @@ struct NestRoute<'a, 't> {
     class: Node<'t>,
 }
 
-fn named_imports<'a>(root: Node, code: &'a [u8], module: &str) -> Imports<'a> {
+pub(in crate::cfg) fn named_imports<'a>(root: Node, code: &'a [u8], module: &str) -> Imports<'a> {
     let mut locals = HashMap::new();
     for statement in root.named_children(&mut root.walk()) {
         if statement.fkind() != "import_statement"

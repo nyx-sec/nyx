@@ -280,7 +280,11 @@ fn js_expr_is_string_valued(
 /// Initialiser of the nearest `const` / `let` / `var` declaration of `name`
 /// in a block enclosing `from`.  `None` when a parameter of an enclosing
 /// function binds `name` first, or when no initialised declaration is found.
-fn js_local_initializer<'a>(from: Node<'a>, name: &str, code: &[u8]) -> Option<Node<'a>> {
+pub(in crate::cfg) fn js_local_initializer<'a>(
+    from: Node<'a>,
+    name: &str,
+    code: &[u8],
+) -> Option<Node<'a>> {
     let mut scope = from.parent();
     while let Some(s) = scope {
         if matches!(
