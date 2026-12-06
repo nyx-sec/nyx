@@ -66,7 +66,7 @@ impl RustCrateScopes {
     }
 
     #[cfg(not(feature = "dynamic"))]
-    pub(crate) fn standard_borrow_scope(&self, file: &Path) -> bool {
+    pub(crate) fn standard_storage_scope(&self, file: &Path) -> bool {
         !self.partial_borrow_root
             && !self.relocated_borrow_files.contains(file)
             && self.standard_map_scope(file)

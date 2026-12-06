@@ -2239,6 +2239,48 @@ fn rust_raw_slice_checks_a_freshly_collected_byte_vector() {
     }
 }
 
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn rust_collected_extent_checks_the_slice_modules_crate() {
+    let root = tempfile::tempdir().unwrap();
+    let manifest =
+        "[package]\nname='frames'\nversion='0.1.0'\nedition='2015'\n[lib]\npath='lib.rs'\n";
+    let source = "use core::slice;
+        pub fn inspect(count: usize) {
+            let bytes: Vec<u8> = (0..count).map(|_| 0).collect();
+            unsafe { slice::from_raw_parts(bytes.as_ptr(), count + 1); }
+        }";
+    std::fs::write(root.path().join("view.rs"), source).unwrap();
+    let mut cfg = common::test_config(nyx_scanner::utils::config::AnalysisMode::Ast);
+    cfg.scanner.verify = false;
+    for (entry, dependencies, expected) in [
+        ("extern crate core; mod view;", "", true),
+        (
+            "mod core { pub mod slice { pub fn from_raw_parts<T>(_: *const T, _: usize) {} } } mod view;",
+            "",
+            false,
+        ),
+        (
+            "extern crate core; mod view;",
+            "[dependencies]\ncore={package='frame_api',version='1'}",
+            false,
+        ),
+    ] {
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            format!("{manifest}{dependencies}"),
+        )
+        .unwrap();
+        std::fs::write(root.path().join("lib.rs"), entry).unwrap();
+        let findings = nyx_scanner::scan_no_index(root.path(), &cfg).unwrap();
+        assert_eq!(
+            findings.iter().any(|f| f.id == "rs.memory.raw_extent"),
+            expected,
+            "{entry} {dependencies}"
+        );
+    }
+}
+
 #[test]
 fn rust_raw_pointer_requires_an_explicit_drop_of_its_box() {
     // These source fragments are only parsed. The application supplies the replacement value.

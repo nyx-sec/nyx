@@ -299,7 +299,7 @@ pub(crate) fn uses_dropped_box(call: Node, bytes: &[u8], scope: CrateScope) -> b
     let Some(path) = function.child_by_field_name("path") else {
         return false;
     };
-    if scope.is_some_and(|(s, file)| !s.standard_borrow_scope(file))
+    if scope.is_some_and(|(s, file)| !s.standard_storage_scope(file))
         || !path_is(path, StandardPath::Pointer, bytes, scope)
         || std::iter::successors(Some(call), |n| n.parent()).any(|n| {
             matches!(n.kind(), "source_file" | "declaration_list" | "block")

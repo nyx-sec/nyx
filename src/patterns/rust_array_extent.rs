@@ -251,6 +251,9 @@ fn collected_extent(
     src: &[u8],
     scope: CrateScope,
 ) -> Option<bool> {
+    if scope.is_some_and(|(scopes, file)| !scopes.standard_storage_scope(file)) {
+        return None;
+    }
     let count = collected_count(decl, src, scope)?;
     let binding = adjacent_count_binding(decl, count, src)?;
     let ty = binding.child_by_field_name("type")?;
