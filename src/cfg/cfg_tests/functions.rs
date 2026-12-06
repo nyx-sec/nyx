@@ -231,3 +231,106 @@ fn rust_constant_helper_requires_an_active_unshadowed_binding() {
         assert_eq!(input_excluded, marked, "{source}");
     }
 }
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn flask_schema_fields_bind_only_loaded_keyword_formals() {
+    let source = r#"
+from flask import Blueprint
+from flask_apispec import use_kwargs as parse
+from marshmallow import fields as f
+from webargs.flaskparser import use_kwargs as parse_query, use_args
+from local_services import other_parser, local, config, wrap_service
+bp = Blueprint("reports", __name__)
+
+@bp.route("/one")
+@parse({"title": f.Str(required=True), "fixed": f.Constant("daily"), "stamp": f.Str(dump_only=True)})
+def report(title, fixed=None, stamp=None, service=None):
+    return title
+
+@bp.get("/two")
+@parse_query({"name": f.String(), "NAME": f.String(dump_only=True)}, location="query")
+def search(*, name=None, NAME=None):
+    return name
+
+@bp.route("/three")
+@parse({"setting": f.Str()})
+def positional(setting=None, /, **extra):
+    return setting
+
+@parse({"value": f.Str()})
+@bp.route("/four")
+def reversed_order(value=None):
+    return value
+
+@bp.route("/five")
+@parse({"value": f.Str()})
+@wrap_service
+def wrapped(value=None):
+    return value
+
+@bp.route("/six")
+@parse({"value": f.Str()}, apply=False)
+def disabled(value=None):
+    return value
+
+@local.route("/seven")
+@parse({"value": f.Str()})
+def unrelated_router(value=None):
+    return value
+
+@bp.route("/eight")
+@parse_query({"value": f.Str()}, req=config)
+def alternate_request(value=None):
+    return value
+
+@bp.route("/expanded")
+@use_args({"value": f.Str()}, as_kwargs=True)
+def expanded(value=None):
+    return value
+
+@bp.route("/mapping")
+@use_args({"value": f.Str()})
+def mapping(value=None):
+    return value
+
+parse = other_parser
+@bp.route("/nine")
+@parse({"value": f.Str()})
+def shadowed(value=None):
+    return value
+"#;
+    let cfg = parse_to_file_cfg(
+        source.as_bytes(),
+        "python",
+        tree_sitter_python::LANGUAGE.into(),
+    );
+    let bound = |name: &str| {
+        let body = cfg
+            .bodies
+            .iter()
+            .find(|body| body.meta.name.as_deref() == Some(name))
+            .unwrap();
+        body.meta
+            .params
+            .iter()
+            .zip(&body.meta.param_route_capture)
+            .filter_map(|(param, &flag)| flag.then_some(param.as_str()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(bound("report"), ["title"]);
+    assert_eq!(bound("expanded"), ["value"]);
+    assert_eq!(bound("search"), ["name"]);
+    for name in [
+        "positional",
+        "reversed_order",
+        "wrapped",
+        "disabled",
+        "unrelated_router",
+        "alternate_request",
+        "mapping",
+        "shadowed",
+    ] {
+        assert!(bound(name).is_empty(), "{name}");
+    }
+}

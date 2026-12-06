@@ -99,6 +99,8 @@ mod nested_calls;
 mod params;
 pub(crate) mod python_bindings;
 mod python_configparser;
+#[cfg(not(feature = "dynamic"))]
+mod python_flask_fields;
 pub(crate) mod python_flask_html;
 mod python_html_tokens;
 mod python_literal_collections;
