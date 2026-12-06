@@ -1335,6 +1335,8 @@ mod tests {
                 sanitizer_caps: Cap::empty(),
                 sink_caps: Cap::empty(),
                 param_count: params.len(),
+                #[cfg(not(feature = "dynamic"))]
+                python_predicate_signature: None,
                 param_names: params.iter().map(|p| p.to_string()).collect(),
                 propagating_params: Vec::new(),
                 tainted_sink_params: Vec::new(),

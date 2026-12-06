@@ -2460,6 +2460,32 @@ pub(in crate::cfg) fn push_node<'a>(
         header_call_propagates = true;
     }
 
+    #[cfg(not(feature = "dynamic"))]
+    let python_predicate =
+        if lang == "python" && labels.is_empty() && matches!(kind, StmtKind::If | StmtKind::Loop) {
+            match header {
+                Some(HeaderExpr::Condition(condition)) => {
+                    super::super::python_predicate::bound(condition, code)
+                }
+                None if kind == StmtKind::If => super::super::python_predicate::bound(ast, code),
+                _ => None,
+            }
+        } else {
+            None
+        };
+    #[cfg(not(feature = "dynamic"))]
+    if let Some(predicate) = &python_predicate {
+        text = match &predicate.call.target {
+            super::super::python_predicate::Target::Local(name, _) => name.to_string(),
+            super::super::python_predicate::Target::Import(path) => {
+                path.rsplit('.').next().unwrap_or(path).to_owned()
+            }
+        };
+        inner_text_span = Some((predicate.node.start_byte(), predicate.node.end_byte()));
+        call_ast = Some(predicate.node);
+        header_call_propagates = true;
+    }
+
     // A receiver-qualified File.exists() in a condition or return receives
     // its sink label after SSA resolves the receiver type.
     let java_exists_call =
@@ -2740,6 +2766,13 @@ pub(in crate::cfg) fn push_node<'a>(
             .unwrap_or_default()
     } else {
         Vec::new()
+    };
+    #[cfg(not(feature = "dynamic"))]
+    let python_value = if let Some(predicate) = python_predicate {
+        arg_uses = predicate.arg_uses;
+        Some(PythonValue::Predicate(Box::new(predicate.call)))
+    } else {
+        python_value
     };
     // Only the first compiler argument is template source. A later spread
     // leaves that position intact. Static member names are not variable reads.

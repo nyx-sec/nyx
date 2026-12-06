@@ -510,6 +510,8 @@ pub struct FuncSummary {
 
     /// Parameter names in declaration order.
     pub param_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python_predicate_signature: Option<Box<crate::cfg::python_predicate::Signature>>,
 
     // ── Taint behaviour ──────────────────────────────────────────────────
     // Stored as raw `u32` so serde doesn't need to know about `bitflags`.
@@ -3949,6 +3951,8 @@ pub(crate) fn synthesize_disambig(summary: &FuncSummary) -> u32 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     summary.param_count.hash(&mut h);
     summary.param_names.hash(&mut h);
+    #[cfg(not(feature = "dynamic"))]
+    summary.python_predicate_signature.hash(&mut h);
     summary.container.hash(&mut h);
     summary.kind.hash(&mut h);
     summary.file_path.hash(&mut h);

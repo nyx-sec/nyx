@@ -433,6 +433,14 @@ pub(in crate::cfg) fn build_function_arm<'a>(
             sink_caps: fn_sink_bits,
             param_count,
             param_names: param_names.clone(),
+            python_predicate_signature: if lang == "python"
+                && param_count > 0
+                && (!fn_sink_bits.is_empty() || !callees.is_empty())
+            {
+                crate::cfg::python_predicate::exported_signature(ast, code)
+            } else {
+                None
+            },
             propagating_params,
             tainted_sink_params,
             callees,

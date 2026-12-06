@@ -81,7 +81,19 @@ pub(in crate::cfg) fn pre_emit_nested_sinks(
         "javascript" | "typescript" | "tsx" => {
             crate::cfg::js_template_compilers::nested_calls(ast, lang)
         }
+        #[cfg(feature = "dynamic")]
         "python" => python_pathlib::nested_path_sinks(ast, code),
+        #[cfg(not(feature = "dynamic"))]
+        "python" => {
+            let mut sinks = python_pathlib::nested_path_sinks(ast, code);
+            if let Some(call) = python_predicate::boolean_operand_sink(ast, code)
+                && !sinks.contains(&call)
+            {
+                sinks.push(call);
+            }
+            sinks
+        }
+
         "rust" => rust_fs::nested_sinks(ast, code),
         "java" => java_xpath::nested_sinks(ast, code),
         "go" => {

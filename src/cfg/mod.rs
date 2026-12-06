@@ -102,6 +102,8 @@ mod python_configparser;
 pub(crate) mod python_flask_html;
 mod python_html_tokens;
 mod python_literal_collections;
+#[cfg(not(feature = "dynamic"))]
+pub mod python_predicate;
 mod python_request;
 mod python_returned_closure;
 pub(crate) use python_literal_collections::is_constant_read as python_constant_collection_read;

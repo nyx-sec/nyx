@@ -13,6 +13,8 @@ pub struct LocalFuncSummary {
     pub sink_caps: Cap,
     pub param_count: usize,
     pub param_names: Vec<String>,
+    #[cfg(not(feature = "dynamic"))]
+    pub python_predicate_signature: Option<Box<crate::cfg::python_predicate::Signature>>,
     /// Which parameter indices (0‑based) flow through to the return value.
     pub propagating_params: Vec<usize>,
     /// Which parameter indices flow to internal sinks.

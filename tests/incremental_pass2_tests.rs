@@ -301,6 +301,186 @@ fn changing_a_callee_updates_its_caller() {
 }
 
 #[test]
+fn python_condition_helper_summary_reads_only_its_selected_argument() {
+    let _guard = lock();
+    let project = Project::empty();
+    let mut config = test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    project.write(
+        "catalog.py",
+        "def available(name, note):\n    return bool(open(name))\n",
+    );
+    for (condition, expected) in [
+        ("if not available(entry, 'memo'):", true),
+        ("while available(entry, 'memo'):", true),
+        ("if active and available(entry, 'memo'):", true),
+        ("if available(note='memo', name=entry):", true),
+        ("if available(note=entry, name='catalog'):", false),
+        ("if available('catalog', entry):", false),
+        ("if available('catalog', 'memo'):", false),
+        ("if active:", false),
+    ] {
+        project.write("reader.py", &format!("from catalog import available\ndef read(active):\n    entry = input()\n    {condition}\n        return True\n"));
+        let findings = nyx_scanner::scan_no_index(&project.root, &config).unwrap();
+        let flows: Vec<_> = findings
+            .iter()
+            .filter(|f| f.id.starts_with("taint-unsanitised-flow"))
+            .collect();
+        assert_eq!(
+            !flows.is_empty(),
+            expected && !cfg!(feature = "dynamic"),
+            "{condition} {flows:?}"
+        );
+    }
+}
+
+#[test]
+fn python_condition_helper_requires_the_imported_function_to_run() {
+    let _guard = lock();
+    let project = Project::empty();
+    let mut config = test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    std::fs::create_dir(project.root.join("views")).unwrap();
+    project.write("views/__init__.py", "");
+    project.write(
+        "unrelated.py",
+        "def consult(name):\n    open(name)\n    return True\n",
+    );
+    for (definition, import, expression, expected) in [
+        (
+            "def consult(*, path, note):\n    open(path)\n    return True",
+            "from .catalog import consult as check",
+            "check(note='memo', path=entry)",
+            true,
+        ),
+        (
+            "def consult(*, path, note):\n    open(path)\n    return True",
+            "from .catalog import consult as check",
+            "check(note=entry, path='fixed')",
+            false,
+        ),
+        (
+            "def consult(name):\n    open(name)\n    return True",
+            "from missing import consult",
+            "consult(entry)",
+            false,
+        ),
+        (
+            "def consult(name):\n    open(name)\n    return True",
+            "import consult",
+            "consult(entry)",
+            false,
+        ),
+        (
+            "def consult(name):\n    yield open(name)",
+            "from .catalog import consult",
+            "consult(entry)",
+            false,
+        ),
+        (
+            "async def consult(name):\n    open(name)\n    return True",
+            "from .catalog import consult",
+            "consult(entry)",
+            false,
+        ),
+        (
+            "async def consult(name):\n    open(name)\n    return True",
+            "from .catalog import consult",
+            "await consult(entry)",
+            true,
+        ),
+        (
+            "def consult(name, enabled=True):\n    if enabled:\n        open(name)\n    return True",
+            "from .catalog import consult",
+            "consult(entry, False)",
+            false,
+        ),
+        (
+            "def consult(name, enabled=True):\n    if enabled:\n        open(name)\n    return True",
+            "from .catalog import consult",
+            "consult(entry, True)",
+            true,
+        ),
+    ] {
+        project.write("views/catalog.py", definition);
+        project.write("views/reader.py", &format!("{import}\nasync def read():\n    entry = input()\n    if {expression}:\n        return True\n"));
+        let findings = nyx_scanner::scan_no_index(&project.root, &config).unwrap();
+        let flows: Vec<_> = findings
+            .iter()
+            .filter(|f| f.id.starts_with("taint-unsanitised-flow"))
+            .collect();
+        assert_eq!(
+            !flows.is_empty(),
+            expected && !cfg!(feature = "dynamic"),
+            "{import} {expression} {flows:?}"
+        );
+        assert!(
+            flows
+                .iter()
+                .all(|f| Path::new(&f.path).ends_with("views/catalog.py"))
+        );
+    }
+}
+
+#[test]
+fn python_condition_helper_resolves_its_local_declaration() {
+    let _guard = lock();
+    let project = Project::empty();
+    let mut config = test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    project.write("reader.py", "def available(name):\n    def other():\n        yield 1\n    open(name)\n    return True\n\ndef read():\n    entry = input()\n    if available(entry):\n        return True\n");
+    let findings = nyx_scanner::scan_no_index(&project.root, &config).unwrap();
+    assert_eq!(
+        findings
+            .iter()
+            .any(|f| f.id.starts_with("taint-unsanitised-flow")),
+        !cfg!(feature = "dynamic")
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn python_condition_helper_refreshes_a_persisted_index() {
+    let _guard = lock();
+    let project = Project::empty();
+    project.write(
+        "catalog.py",
+        "def available(name):\n    open(name)\n    return True\n",
+    );
+    project.write("reader.py", "from catalog import available\ndef read():\n    entry = input()\n    if available(entry):\n        return True\n");
+    let (first, _) = project.indexed(false);
+    assert!(
+        first
+            .iter()
+            .any(|f| f.id.starts_with("taint-unsanitised-flow"))
+    );
+    {
+        let conn = rusqlite::Connection::open(&project.db).unwrap();
+        let rows = conn.execute("UPDATE function_summaries SET summary = json_remove(summary, '$.python_predicate_signature') WHERE name = 'available' AND json_type(summary, '$.python_predicate_signature') = 'object'", []).unwrap();
+        assert_eq!(rows, 1);
+        conn.execute(
+            "UPDATE nyx_metadata SET value = '12' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+    }
+    let (migrated, stats) = project.indexed(false);
+    assert!(stats.units_analysed > 0);
+    assert_same(
+        &first,
+        &migrated,
+        &project.root,
+        "prior Python predicate schema",
+    );
+    assert_eq!(
+        project
+            .step("reopened Python predicate index")
+            .units_analysed,
+        0
+    );
+}
+
+#[test]
 fn new_definition_resolves_a_previously_unresolved_call() {
     let _g = lock();
     let p = Project::empty();
