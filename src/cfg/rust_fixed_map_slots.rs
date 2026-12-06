@@ -60,10 +60,17 @@ fn mentions_except(
             }
             "identifier" | "shorthand_field_identifier" => {
                 let name = node_str(n, code)?;
-                if !name.is_ascii() {
+                let name = name.strip_prefix("r#").unwrap_or(name);
+                let same = if name.is_ascii() {
+                    name == target
+                } else if n.fkind() == "shorthand_field_identifier" {
+                    // The Kelvin sign is the only non-ASCII identifier character
+                    // whose canonical decomposition is ASCII. The target is ASCII.
+                    name.contains('\u{212a}') && name.replace('\u{212a}', "K") == target
+                } else {
                     return None;
-                }
-                if name.strip_prefix("r#").unwrap_or(name) == target && !allowed(n) {
+                };
+                if same && !allowed(n) {
                     found = true;
                 }
             }
