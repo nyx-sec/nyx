@@ -1,3 +1,6 @@
+#[cfg(not(feature = "dynamic"))]
+#[path = "rust_box_borrow.rs"]
+pub(crate) mod box_borrow;
 #[path = "rust_parsed_addresses.rs"]
 pub(crate) mod parsed_addresses;
 use crate::evidence::Confidence;
@@ -27,6 +30,22 @@ pub const PATTERNS: &[Pattern] = &[
                      function: (generic_function
                        function: (scoped_identifier name: (identifier) @leaf)) @fn
                      (#any-of? @leaf "transmute_copy" "r#transmute_copy")) @vuln"#,
+        severity: Severity::High,
+        tier: PatternTier::A,
+        category: PatternCategory::MemorySafety,
+        confidence: Confidence::High,
+    },
+    #[cfg(not(feature = "dynamic"))]
+    Pattern {
+        id: "rs.memory.dropped_box_borrow",
+        description: "A raw pointer accesses a Box allocation after its owner was dropped",
+        query: r#"(call_expression
+                     function: (scoped_identifier name: (identifier) @op)
+                     arguments: (arguments . (identifier))
+                     (#any-of? @op "write" "read" "write_unaligned" "read_unaligned"
+                                   "write_volatile" "read_volatile" "r#write" "r#read"
+                                   "r#write_unaligned" "r#read_unaligned"
+                                   "r#write_volatile" "r#read_volatile")) @vuln"#,
         severity: Severity::High,
         tier: PatternTier::A,
         category: PatternCategory::MemorySafety,

@@ -70,6 +70,7 @@ pub(crate) fn rust_source_scopes(
     let mut directories = std::collections::BTreeSet::new();
     let mut uses_crate_scopes = false;
     let mut uses_vector_arguments = false;
+
     let mut macro_files = Vec::new();
     let mut any_rust = false;
     for path in rust_files.clone() {
@@ -146,6 +147,10 @@ pub(crate) fn rust_source_scopes(
     }
     if !any_rust {
         return None;
+    }
+    #[cfg(not(feature = "dynamic"))]
+    if uses_crate_scopes {
+        crate_scopes.check_borrow_root(root);
     }
     if uses_vector_arguments {
         crate_scopes.collect_vector_modules(root, &macro_files);

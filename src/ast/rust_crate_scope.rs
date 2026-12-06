@@ -26,19 +26,35 @@ impl Prelude {
 pub struct RustCrateScopes {
     roots: BTreeMap<PathBuf, BTreeMap<PathBuf, Prelude>>,
     uncertain_vector_modules: BTreeSet<PathBuf>,
+    #[cfg(not(feature = "dynamic"))]
+    partial_borrow_root: bool,
     dependencies: BTreeMap<PathBuf, BTreeSet<String>>,
     map_root_scopes: BTreeMap<PathBuf, bool>,
 }
 
+fn partial_rust_tree(root: &Path) -> bool {
+    root.ancestors().skip(1).any(|dir| {
+        ["Cargo.toml", "lib.rs", "main.rs", "mod.rs"]
+            .iter()
+            .any(|name| dir.join(name).is_file())
+    })
+}
+
 impl RustCrateScopes {
+    #[cfg(not(feature = "dynamic"))]
+    pub(crate) fn check_borrow_root(&mut self, root: &Path) {
+        self.partial_borrow_root = partial_rust_tree(root);
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    pub(crate) fn standard_borrow_scope(&self, file: &Path) -> bool {
+        !self.partial_borrow_root && self.standard_map_scope(file)
+    }
+
     pub(crate) fn collect_vector_modules(&mut self, root: &Path, files: &[&PathBuf]) {
         // Scanning only a package's subtree can omit its macro imports and
         // declaring modules. This also applies to loose Rust module trees.
-        if root.ancestors().skip(1).any(|dir| {
-            ["Cargo.toml", "lib.rs", "main.rs", "mod.rs"]
-                .iter()
-                .any(|name| dir.join(name).is_file())
-        }) {
+        if partial_rust_tree(root) {
             self.uncertain_vector_modules.insert(root.to_owned());
         }
         for file in files {
@@ -206,6 +222,10 @@ impl RustCrateScopes {
     }
 
     pub(crate) fn has_bindings(&self) -> bool {
+        #[cfg(not(feature = "dynamic"))]
+        if self.partial_borrow_root {
+            return true;
+        }
         !self.uncertain_vector_modules.is_empty()
             || !self.roots.is_empty()
             || self.dependencies.values().any(|deps| !deps.is_empty())
