@@ -491,6 +491,26 @@ fn rust_fixed_map_lookup_requires_a_literal_at_the_selected_key() {
 }
 
 #[test]
+fn rust_fixed_map_shorthand_checks_the_normalized_binding() {
+    let source = r#"use std::collections::HashMap;
+struct Fields { café: HashMap<&'static str, String> }
+fn select(input: String) {
+    let mut Key = HashMap::new();
+    Key.insert("other", input.clone());
+    Key.insert("fixed", "manual".to_string());
+    let mut next = HashMap::new();
+    next.insert("fixed", input);
+    let fields = Fields { café: next };
+    let Fields { café } = fields;
+    let selected = Key.get("fixed").unwrap();
+    let _ = std::process::Command::new(selected);
+}"#;
+    assert!(rust_unguarded_sinks(source.as_bytes()).is_empty());
+    let rebound = source.replace("café", "\u{212a}ey");
+    assert!(!rust_unguarded_sinks(rebound.as_bytes()).is_empty());
+}
+
+#[test]
 fn rust_fixed_map_requires_unambiguous_names_and_keys() {
     let source = r#"use std::collections::HashMap;
         use std::process::Command;

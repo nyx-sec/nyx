@@ -2422,12 +2422,12 @@ pub(in crate::cfg) fn push_node<'a>(
 
     let collection_literal = if matches!(lang, "java" | "rust")
         && labels.is_empty()
-        && defines.is_some()
+        && let Some(name) = defines.as_deref()
         && extra_defines.is_empty()
         && rmw.is_none()
     {
         if lang == "rust" {
-            crate::cfg::rust_fixed_map_slots::assignment_reads_literal(ast, code)
+            crate::cfg::rust_fixed_map_slots::binding_reads_literal(ast, name, code)
         } else {
             java_literal_lists::assignment_reads_literal(ast, code)
         }

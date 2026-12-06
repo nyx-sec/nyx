@@ -43,7 +43,13 @@ fn closed_value<'a>(node: Node, code: &'a [u8]) -> Option<&'a str> {
 
 // Hidden mutations in a macro can refer to an identifier absent at its call.
 // Rust normalizes identifiers to NFC. Keep the general data flow for non-ASCII names.
-fn mentions(node: Node, target: &str, code: &[u8], budget: &mut usize) -> Option<bool> {
+fn mentions_except(
+    node: Node,
+    target: &str,
+    code: &[u8],
+    budget: &mut usize,
+    allowed: impl Fn(Node) -> bool,
+) -> Option<bool> {
     let mut stack = vec![node];
     let mut found = false;
     while let Some(n) = stack.pop() {
@@ -52,12 +58,21 @@ fn mentions(node: Node, target: &str, code: &[u8], budget: &mut usize) -> Option
             "macro_invocation" | "macro_definition" | "attribute_item" | "unsafe_block" => {
                 return None;
             }
-            "identifier" => {
+            "identifier" | "shorthand_field_identifier" => {
                 let name = node_str(n, code)?;
-                if !name.is_ascii() {
+                let name = name.strip_prefix("r#").unwrap_or(name);
+                let same = if name.is_ascii() {
+                    name == target
+                } else if n.fkind() == "shorthand_field_identifier" {
+                    // The Kelvin sign is the only non-ASCII identifier character
+                    // whose canonical decomposition is ASCII. The target is ASCII.
+                    name.contains('\u{212a}') && name.replace('\u{212a}', "K") == target
+                } else {
                     return None;
+                };
+                if same && !allowed(n) {
+                    found = true;
                 }
-                found |= name.strip_prefix("r#").unwrap_or(name) == target;
             }
             _ => {}
         }
@@ -66,14 +81,119 @@ fn mentions(node: Node, target: &str, code: &[u8], budget: &mut usize) -> Option
     Some(found)
 }
 
-pub(super) fn assignment_reads_literal<'a>(stmt: Node, code: &'a [u8]) -> Option<&'a str> {
-    if stmt.fkind() != "let_declaration" || !rust_std_names::map_scope_available() {
+fn within(node: Node, scope: Node) -> bool {
+    node.start_byte() >= scope.start_byte() && node.end_byte() <= scope.end_byte()
+}
+
+fn mentions_map(node: Node, binding: &str, code: &[u8], budget: &mut usize) -> Option<bool> {
+    // A shorthand field binds a new local. Only a pattern in the surrounding
+    // block can replace the map that the later lookup reads.
+    let pattern = node.child_by_field_name("pattern");
+    mentions_except(node, binding, code, budget, |id| {
+        id.fkind() == "shorthand_field_identifier"
+            && !(node.fkind() == "let_declaration" && pattern.is_some_and(|p| within(id, p)))
+    })
+}
+
+// A copy of the reference can be replaced through a mutable alias. The CFG
+// may still see its original definition when a later call reads the copy.
+// Refine only calls that consume the bound value and discard their result.
+fn discarded_argument(mut value: Node, code: &[u8]) -> Option<bool> {
+    for _ in 0..8 {
+        let parent = value.parent()?;
+        match parent.fkind() {
+            "reference_expression" | "parenthesized_expression" => value = parent,
+            "field_expression" if parent.child_by_field_name("value") == Some(value) => {
+                let call = parent.parent()?;
+                let (receiver, _, args) = method(call, code)?;
+                if receiver != value || children(args).next().is_some() {
+                    return None;
+                }
+                value = call;
+            }
+            "arguments" => {
+                let call = parent.parent()?;
+                let target = call.child_by_field_name("function")?;
+                let stmt = call.parent()?;
+                if call.fkind() != "call_expression"
+                    || !matches!(target.fkind(), "identifier" | "scoped_identifier")
+                    || children(parent).nth(1).is_some()
+                {
+                    return None;
+                }
+                return Some(match stmt.fkind() {
+                    "let_declaration" => {
+                        stmt.child_by_field_name("value") == Some(call)
+                            && stmt.child_by_field_name("pattern")?.fkind() == "_"
+                    }
+                    "expression_statement" => true,
+                    _ => false,
+                });
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+// The CFG keys definitions by name. Only refine an if-let binding when all
+// its other occurrences are reads in the matching branch. In particular an
+// outer binding used by the else branch or after the if keeps its own flow.
+fn condition_binding_is_scoped(expr: Node, func: Node, defines: &str, code: &[u8]) -> Option<bool> {
+    let pattern = expr
+        .child_by_field_name("condition")?
+        .child_by_field_name("pattern")?;
+    let mut fields = children(pattern);
+    let variant = fields.next()?;
+    let bound = fields.next()?;
+    if pattern.fkind() != "tuple_struct_pattern"
+        || pattern.child_by_field_name("type") != Some(variant)
+        || node_str(variant, code)? != "Some"
+        || bound.fkind() != "identifier"
+        || node_str(bound, code)? != defines
+        || !defines.is_ascii()
+        || defines.starts_with("r#")
+        || fields.next().is_some()
+    {
         return None;
     }
-    let (get, unwrap, args) = method(stmt.child_by_field_name("value")?, code)?;
-    if unwrap != "unwrap" || children(args).next().is_some() {
+    let body = expr.child_by_field_name("consequence")?;
+    let allowed =
+        |n: Node| n == bound || within(n, body) && discarded_argument(n, code) == Some(true);
+    Some(!mentions_except(func, defines, code, &mut 1024, allowed)?)
+}
+
+pub(super) fn binding_reads_literal<'a>(
+    ast: Node,
+    defines: &str,
+    code: &'a [u8],
+) -> Option<&'a str> {
+    if !rust_std_names::map_scope_available() {
         return None;
     }
+    let (stmt, get) = match ast.fkind() {
+        "let_declaration" => {
+            let (get, unwrap, args) = method(ast.child_by_field_name("value")?, code)?;
+            if unwrap != "unwrap" || children(args).next().is_some() {
+                return None;
+            }
+            (ast, get)
+        }
+        "if_expression" => {
+            let cond = ast.child_by_field_name("condition")?;
+            if cond.fkind() != "let_condition" {
+                return None;
+            }
+            let parent = ast.parent()?;
+            let stmt = if parent.fkind() == "expression_statement" {
+                parent
+            } else {
+                ast
+            };
+            (stmt, cond.child_by_field_name("value")?)
+        }
+        _ => return None,
+    };
     let (recv, name, args) = method(get, code)?;
     let mut keys = children(args);
     let key = literal(keys.next()?, code)?;
@@ -137,9 +257,15 @@ pub(super) fn assignment_reads_literal<'a>(stmt: Node, code: &'a [u8]) -> Option
             {
                 return None;
             }
-            return slot;
+            let value = slot?;
+            if ast.fkind() == "if_expression"
+                && !condition_binding_is_scoped(ast, func, defines, code)?
+            {
+                return None;
+            }
+            return Some(value);
         }
-        if !mentions(prior, binding, code, &mut budget)? {
+        if !mentions_map(prior, binding, code, &mut budget)? {
             continue;
         }
         if prior.fkind() != "expression_statement" {
@@ -153,7 +279,7 @@ pub(super) fn assignment_reads_literal<'a>(stmt: Node, code: &'a [u8]) -> Option
             || node_str(target, code)? != binding
             || insert != "insert"
             || operands.next().is_some()
-            || mentions(value, binding, code, &mut budget)?
+            || mentions_map(value, binding, code, &mut budget)?
         {
             return None;
         }

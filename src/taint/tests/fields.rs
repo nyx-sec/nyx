@@ -558,6 +558,104 @@ fn rust_map_read_of_other_literal_key_is_clean() {
     assert_taint_clean("rust", &src);
 }
 
+const RUST_MAP_CONDITION: &str = r#"    let mut catalog = HashMap::new();
+    catalog.insert("form", user.clone());
+    catalog.insert("guide", "guide.txt".to_string());
+    if let Some(entry) = catalog.get("guide") {
+        let _ = std::fs::read_to_string(entry);
+    }
+"#;
+
+#[test]
+fn rust_map_if_let_reads_only_the_selected_literal() {
+    let body = format!(
+        "{RUST_MAP_CONDITION}    let other = catalog.get(\"form\").unwrap();\n    let _ = std::fs::read_to_string(other);\n"
+    );
+    for (body, lines) in [
+        (body.clone(), vec![11]),
+        (
+            body.replace(r#"get("guide")"#, r#"get("form")"#),
+            vec![8, 11],
+        ),
+    ] {
+        assert_eq!(
+            lang_taint_sink_lines(&rust_fixture("", &body), "rust"),
+            lines
+        );
+    }
+}
+
+#[test]
+fn rust_map_if_let_preserves_unproven_bindings() {
+    for (from, to) in [
+        ("if let", "while let"),
+        (
+            "if let",
+            "let alias = &mut catalog; alias.insert(\"guide\", user.clone());\n    if let",
+        ),
+        ("if let", "records::refresh!();\n    if let"),
+        ("Some(entry)", "Some(mut entry)"),
+        ("let _ =", "let entry = &user;\n        let _ ="),
+        (r#"get("guide")"#, "get(user.as_str())"),
+    ] {
+        let src = rust_fixture("", &RUST_MAP_CONDITION.replace(from, to));
+        assert_taint_fires("rust", &src);
+    }
+    let body = RUST_MAP_CONDITION.replace("if let", "let entry = &user;\n    if let");
+    for tail in [
+        "    let _ = std::fs::read_to_string(entry);\n",
+        "    else { let _ = std::fs::read_to_string(entry); }\n",
+    ] {
+        let src = rust_fixture("", &format!("{body}{tail}"));
+        assert!(lang_taint_sink_lines(&src, "rust").contains(&11), "{src}");
+    }
+}
+
+#[test]
+fn rust_map_if_let_preserves_writes_through_a_copied_reference() {
+    let body = RUST_MAP_CONDITION.replace(
+        "let _ = std::fs::read_to_string(entry);",
+        r#"let mut held = entry;
+        let alias = &mut held;
+        *alias = &user;
+        let _ = std::fs::read_to_string(held);"#,
+    );
+    assert_eq!(
+        lang_taint_sink_lines(&rust_fixture("", &body), "rust"),
+        [11]
+    );
+}
+
+#[test]
+fn rust_map_shorthand_bindings_follow_their_scope() {
+    let fixture = |between: &str| {
+        let body = format!(
+            r#"    let mut catalog = HashMap::new();
+    catalog.insert("form", user.clone());
+    catalog.insert("guide", "guide.txt".to_string());
+    {between}
+    let entry = catalog.get("guide").unwrap();
+    let _ = std::fs::read_to_string(entry);
+"#
+        );
+        format!(
+            "{}struct Tag {{ catalog: u32 }}\nstruct Record {{ catalog: HashMap<&'static str, String> }}\n",
+            rust_fixture("", &body)
+        )
+    };
+    for unrelated in [
+        "{ let Tag { catalog } = Tag { catalog: 1 }; }",
+        "let _ = match (Tag { catalog: 1 }) { Tag { catalog } => 1 };",
+    ] {
+        assert_taint_clean("rust", &fixture(unrelated));
+    }
+    let rebound = r#"let mut incoming = HashMap::new();
+    incoming.insert("guide", user);
+    let record = Record { catalog: incoming };
+    let Record { catalog } = record;"#;
+    assert_taint_fires("rust", &fixture(rebound));
+}
+
 #[test]
 fn rust_map_inline_source_under_other_key_is_clean() {
     let src = "use std::collections::BTreeMap;\npub fn h(headers: &http::HeaderMap) {\n    let mut m: BTreeMap<&str, String> = BTreeMap::new();\n    m.insert(\"name\", headers.get(\"f\").unwrap().to_str().unwrap().to_string());\n    m.insert(\"cfg\", \"/srv/app.toml\".to_string());\n    let p = m.get(\"cfg\").unwrap();\n    let _ = std::fs::read_to_string(p);\n}\n";
