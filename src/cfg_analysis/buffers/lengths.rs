@@ -1024,6 +1024,10 @@ impl<'a, 't, 'c> Lengths<'a, 't, 'c> {
             let format = match name {
                 "printf" | "wprintf" => Some(0),
                 "fprintf" | "fwprintf" | "sprintf" => Some(1),
+                // The legacy swprintf signature omits the size argument.
+                "swprintf" if !args.get(1).is_some_and(|size| sc.syn.eval(*size).is_some()) => {
+                    Some(1)
+                }
                 "snprintf" | "swprintf" => Some(2),
                 _ => None,
             };

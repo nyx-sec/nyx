@@ -1,6 +1,10 @@
+#ifdef _WIN32
+#define _CRT_NON_CONFORMING_SWPRINTFS
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 
 void copy_packet(void) {
     char token[9];
@@ -126,3 +130,14 @@ void wider_alias(void) {
     if (1) label[1] = 0;
     strcpy(copy, (const char *)label); /* KEEP */
 }
+
+#ifdef _WIN32
+void legacy_count_output(void) {
+    wchar_t wide[4];
+    char label[] = "south";
+    char copy[3];
+    if (1) label[0] = 0;
+    swprintf(wide, L"x%hhn", (signed char *)label);
+    strcpy(copy, label); /* KEEP */
+}
+#endif
