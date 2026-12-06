@@ -1,3 +1,5 @@
+#[cfg(not(feature = "dynamic"))]
+pub(in crate::cfg) mod selected_record;
 use crate::cfg::*;
 
 ///

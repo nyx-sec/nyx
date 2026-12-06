@@ -7,7 +7,10 @@ pub(super) fn reads_sink_operand(info: &NodeInfo, lang: &str, caps: Cap, name: &
     let property_key = !cfg!(feature = "dynamic")
         && matches!(lang, "javascript" | "typescript" | "tsx")
         && caps == Cap::PROTOTYPE_POLLUTION
-        && info.call.callee.as_deref() == Some("__index_set__");
+        && matches!(
+            info.call.callee.as_deref(),
+            Some("__index_set__" | "__selected_property_write__")
+        );
     if (format || property_key)
         && let Some(positions) = info.call.sink_payload_args.as_deref()
         && !positions.is_empty()

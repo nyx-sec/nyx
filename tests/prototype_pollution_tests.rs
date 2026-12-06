@@ -249,3 +249,126 @@ fn full_ssa_partial_null_proto_fires_on_unsafe_branch() {
 fn full_ssa_allowlist_guard_does_not_fire() {
     assert_clean("full", "safe_allowlist.js");
 }
+
+#[test]
+fn inherited_selection_keeps_the_key_and_the_written_receiver_distinct() {
+    use nyx_scanner::utils::config::AnalysisMode;
+    let read = "const part = catalog[name] || (catalog[name] = {});";
+    let write = "part.color = input;";
+    let template = r#"export function update() {
+    const params = new URLSearchParams(window.location.search);
+    const name = KEY;
+    const input = params.get('color') || '';
+    const catalog = RECORD;
+    SELECT
+    WRITE
+    return catalog;
+}"#;
+    for (case, key, record, selection, assignment, expected) in [
+        (
+            "ordinary",
+            "params.get('group') || 'notes'",
+            "{notes: {}}",
+            read,
+            write,
+            true,
+        ),
+        (
+            "constant_value",
+            "params.get('group')",
+            "{}",
+            read,
+            "part.color = 'blue';",
+            true,
+        ),
+        (
+            "finite_table",
+            "({first:'notes', second:'forms'})[params.get('group')]",
+            "{}",
+            read,
+            write,
+            false,
+        ),
+        (
+            "custom_get",
+            "({get: (unused) => 'notes'}).get(params.get('group'))",
+            "{}",
+            read,
+            write,
+            false,
+        ),
+        (
+            "no_mutation",
+            "params.get('group')",
+            "{}",
+            read,
+            "void part.color;",
+            false,
+        ),
+        (
+            "finite_key",
+            "params.get('group') ? 'notes' : 'forms'",
+            "{}",
+            read,
+            write,
+            false,
+        ),
+        (
+            "null_proto",
+            "params.get('group')",
+            "Object.create(null)",
+            read,
+            write,
+            false,
+        ),
+        (
+            "literal_null_proto",
+            "params.get('group')",
+            "{__proto__: null}",
+            read,
+            write,
+            false,
+        ),
+        (
+            "separate_receiver",
+            "params.get('group')",
+            "{}",
+            read,
+            "catalog.color = input;",
+            false,
+        ),
+        (
+            "own_guard",
+            "params.get('group')",
+            "{}",
+            "if (!Object.hasOwn(catalog, name)) return catalog; const part = catalog[name];",
+            write,
+            false,
+        ),
+        (
+            "copied_record",
+            "params.get('group')",
+            "{}",
+            "const part = {...catalog[name]};",
+            write,
+            false,
+        ),
+    ] {
+        let source = template
+            .replace("KEY", key)
+            .replace("RECORD", record)
+            .replace("SELECT", selection)
+            .replace("WRITE", assignment);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("display.js"), source).unwrap();
+        let findings = common::scan_fixture_dir(dir.path(), AnalysisMode::Full);
+        let reported = findings
+            .iter()
+            .any(|f| f.line == 7 && f.id.starts_with("taint-prototype-pollution"));
+        assert_eq!(
+            reported,
+            expected && !cfg!(feature = "dynamic"),
+            "{case}: {findings:#?}"
+        );
+    }
+}

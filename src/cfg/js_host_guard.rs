@@ -1199,7 +1199,7 @@ pub(super) fn stable_builtins_except<'t>(
     })
 }
 
-fn intrinsic_uses(node: Node, name: &str, kind: &str, field: &str, code: &[u8]) -> bool {
+pub(super) fn intrinsic_uses(node: Node, name: &str, kind: &str, field: &str, code: &[u8]) -> bool {
     file_root(node).is_some_and(|root| {
         descendants(root).all(|node| {
             if is_name(node, name, code) {

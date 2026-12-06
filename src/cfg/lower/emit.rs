@@ -370,6 +370,34 @@ pub(in crate::cfg) fn pre_emit_sink_assignment_sources(
     ) else {
         return (effective_preds, names);
     };
+    #[cfg(not(feature = "dynamic"))]
+    if crate::pointer::is_enabled()
+        && let Some(key) =
+            crate::cfg::language::js_properties::selected_record::selection_key(assign, code)
+    {
+        let node = g.add_node(NodeInfo {
+            kind: StmtKind::Call,
+            call: CallMeta {
+                callee: Some("__selected_property_write__".into()),
+                arg_uses: vec![vec![key.to_owned()]],
+                sink_payload_args: Some(vec![0]),
+                ..Default::default()
+            },
+            taint: TaintMeta {
+                uses: vec![key.to_owned()],
+                labels: smallvec::smallvec![DataLabel::Sink(Cap::PROTOTYPE_POLLUTION)],
+                ..Default::default()
+            },
+            ast: AstMeta {
+                span: (lhs.start_byte(), lhs.end_byte()),
+                enclosing_func: enclosing_func.map(str::to_owned),
+            },
+            ..Default::default()
+        });
+        connect_all(g, &effective_preds, node, EdgeKind::Seq);
+        effective_preds.clear();
+        effective_preds.push(node);
+    }
     let extra = analysis_rules.and_then(|r| {
         if r.extra_labels.is_empty() {
             None
