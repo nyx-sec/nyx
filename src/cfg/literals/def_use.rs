@@ -29,30 +29,31 @@ fn rmw_def_use(rmw: &RmwAssign, code: &[u8]) -> (Option<String>, Vec<String>) {
     (defs, uses)
 }
 
-/// A bare PHP variable selecting literal strings contributes no bytes. Keep all
-/// reads when another operand uses a variable that could alias the selector.
-fn assignment_value_uses(
-    rhs: Node,
-    lang: &str,
-    code: &[u8],
-    idents: &mut Vec<String>,
-    paths: &mut Vec<String>,
-) {
+/// PHP single-quoted strings cannot interpolate. Double-quoted strings may
+/// contain variables, member accesses, or subscripts as named children.
+fn php_fixed_string(node: Node) -> bool {
+    match node.fkind() {
+        "string" => true,
+        "encapsed_string" => node
+            .named_children(&mut node.walk())
+            .all(|part| matches!(part.fkind(), "string_content" | "escape_sequence")),
+        _ => false,
+    }
+}
+
+/// Every concatenation operand must supply only authored text. An opaque call
+/// can return an alias of the selector even when all of its arguments are fixed.
+fn php_fixed_concatenation(rhs: Node) -> bool {
     let concatenate = |node: Node| {
         node.fkind() == "binary_expression"
             && node
                 .child_by_field_name("operator")
                 .is_some_and(|op| op.fkind() == ".")
     };
-    // Parser recovery can leave extra operands outside the left and right fields.
-    if lang != "php" || rhs.has_error() || !concatenate(crate::cfg::conditions::unwrap_parens(rhs))
-    {
-        collect_idents_with_paths(rhs, code, idents, paths);
-        return;
+    let rhs = crate::cfg::conditions::unwrap_parens(rhs);
+    if !concatenate(rhs) {
+        return false;
     }
-    let initial_idents = idents.len();
-    let initial_paths = paths.len();
-    let mut skipped_selector = false;
     let mut pending: SmallVec<[Node; 8]> = smallvec::smallvec![rhs];
     while let Some(operand) = pending.pop() {
         let node = crate::cfg::conditions::unwrap_parens(operand);
@@ -66,20 +67,26 @@ fn assignment_value_uses(
             pending.push(left);
             continue;
         }
-        if let Some((condition, yes, no)) = crate::cfg::conditions::ternary_parts(node)
-            && condition.fkind() == "variable_name"
-            && [yes, no].iter().all(|arm| {
-                arm.fkind() == "string" && super::constant_values::is_syntactic_literal(*arm, code)
-            })
-        {
-            skipped_selector = true;
+        if php_fixed_string(node) {
             continue;
         }
-        collect_idents_with_paths(node, code, idents, paths);
+        if !crate::cfg::conditions::ternary_parts(node).is_some_and(|(condition, yes, no)| {
+            condition.fkind() == "variable_name" && php_fixed_string(yes) && php_fixed_string(no)
+        }) {
+            return false;
+        }
     }
-    if skipped_selector && (idents.len() != initial_idents || paths.len() != initial_paths) {
-        idents.truncate(initial_idents);
-        paths.truncate(initial_paths);
+    true
+}
+
+fn assignment_value_uses(
+    rhs: Node,
+    lang: &str,
+    code: &[u8],
+    idents: &mut Vec<String>,
+    paths: &mut Vec<String>,
+) {
+    if lang != "php" || rhs.has_error() || !php_fixed_concatenation(rhs) {
         collect_idents_with_paths(rhs, code, idents, paths);
     }
 }
