@@ -40,11 +40,16 @@ pub struct RustCrateScopes {
     map_root_scopes: BTreeMap<PathBuf, bool>,
 }
 
-fn partial_rust_tree(root: &Path) -> bool {
+pub(super) fn partial_rust_tree(root: &Path) -> bool {
     root.ancestors().skip(1).any(|dir| {
         ["Cargo.toml", "lib.rs", "main.rs", "mod.rs"]
             .iter()
-            .any(|name| dir.join(name).is_file())
+            .any(|name| {
+                let path = dir.join(name);
+                let found = path.is_file();
+                crate::summary::deps::note_is_file(&path, found);
+                found
+            })
     })
 }
 
@@ -147,15 +152,8 @@ impl RustCrateScopes {
                 let table = meta.is_file().then(|| cargo_manifest(&manifest)).flatten();
                 #[cfg(not(feature = "dynamic"))]
                 if let Some(table) = &table {
-                    let targets = ["bin", "example", "test", "bench"]
-                        .into_iter()
-                        .filter_map(|kind| table.get(kind).and_then(toml::Value::as_array))
-                        .flatten()
-                        .chain(table.get("lib"));
-                    self.explicit_targets.extend(
-                        targets
-                            .filter_map(|target| Some(parent.join(target.get("path")?.as_str()?))),
-                    );
+                    self.explicit_targets
+                        .extend(declared_target_paths(table).map(|path| parent.join(path)));
                     if let Some(path) = table
                         .get("package")
                         .and_then(|pkg| pkg.get("build"))
@@ -342,6 +340,57 @@ fn read_bounded(path: &Path, limit: u64) -> Option<Vec<u8>> {
 fn cargo_manifest(path: &Path) -> Option<toml::Table> {
     let bytes = read_bounded(path, 1024 * 1024)?;
     std::str::from_utf8(&bytes).ok()?.parse().ok()
+}
+
+#[cfg(not(feature = "dynamic"))]
+fn declared_target_paths(table: &toml::Table) -> impl Iterator<Item = &str> {
+    ["bin", "example", "test", "bench"]
+        .into_iter()
+        .filter_map(|kind| table.get(kind).and_then(toml::Value::as_array))
+        .flatten()
+        .chain(table.get("lib"))
+        .filter_map(|target| target.get("path")?.as_str())
+}
+
+#[cfg(not(feature = "dynamic"))]
+pub(super) fn cargo_target_entrypoint(file: &Path, package: &Path) -> bool {
+    crate::summary::deps::note_opaque();
+    let Some(table) = cargo_manifest(&package.join("Cargo.toml")) else {
+        return false;
+    };
+    if declared_target_paths(&table).any(|path| package.join(path) == file) {
+        return true;
+    }
+    let Ok(relative) = file.strip_prefix(package.join("src/bin")) else {
+        return false;
+    };
+    let name = match relative.components().count() {
+        1 => relative.file_stem(),
+        2 if relative.file_name().is_some_and(|n| n == "main.rs") => {
+            relative.parent().and_then(Path::file_name)
+        }
+        _ => return false,
+    }
+    .and_then(|name| name.to_str());
+    let Some(pkg) = table.get("package") else {
+        return false;
+    };
+    if let Some(bins) = table.get("bin").and_then(toml::Value::as_array)
+        && let Some(target) = bins
+            .iter()
+            .find(|bin| bin.get("name").and_then(toml::Value::as_str) == name)
+    {
+        return target.get("path").is_none();
+    }
+    pkg.get("autobins")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or_else(|| {
+            table.get("bin").is_none()
+                || pkg
+                    .get("edition")
+                    .and_then(toml::Value::as_str)
+                    .is_some_and(|edition| edition != "2015")
+        })
 }
 
 fn cargo_std_dependencies(manifest: &toml::Table) -> BTreeSet<String> {

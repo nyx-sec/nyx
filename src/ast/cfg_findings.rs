@@ -349,12 +349,13 @@ impl ParsedFile<'_> {
                     if candidate.confirmed(globals, &namespace, self.source.path, scan_root)
                         && (!candidate.uses_format || !*inherited_format)
                     {
+                        let (id, message) = candidate.diagnostic();
                         emit(
                             candidate.source,
                             candidate.comparison,
                             "comparison",
-                            "rs.authn.timing_unsafe_compare",
-                            "An incoming credential is compared with ordinary string equality to decide an authentication rejection. Use a constant-time credential check.",
+                            id,
+                            message,
                         );
                     }
                 }

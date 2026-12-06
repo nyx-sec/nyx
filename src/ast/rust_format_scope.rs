@@ -68,43 +68,146 @@ fn ambiguous(path: &Path, descendants: &[&std::ffi::OsStr]) -> bool {
 /// same-named sibling on disk. A partial source tree may omit its declaring file.
 #[cfg(not(feature = "dynamic"))]
 pub(crate) fn file_module_overridden(dir: &Path, name: &str, root: Option<&Path>) -> bool {
-    [
+    matches!(file_module(dir, &[name], root), Declaration::Replaced)
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Declaration {
+    Missing,
+    External,
+    Replaced,
+}
+
+#[cfg(not(feature = "dynamic"))]
+fn declaration(mut scope: Node, names: &[&str], bytes: &[u8]) -> Declaration {
+    for (i, &name) in names.iter().enumerate().rev() {
+        if crate::rust_resolve::uncertain_module_body(scope, bytes)
+            || crate::rust_resolve::parse_scope_uses(bytes, scope)
+                .aliases
+                .keys()
+                .any(|key| key.trim_start_matches("r#") == name)
+        {
+            return Declaration::Replaced;
+        }
+        let mut walk = scope.walk();
+        let mut items = scope.named_children(&mut walk).filter(|item| {
+            item.kind() == "mod_item"
+                && crate::patterns::rust::name_field(*item, "name", bytes) == Some(name)
+        });
+        let Some(item) = items.next() else {
+            return Declaration::Missing;
+        };
+        if items.next().is_some() || crate::rust_resolve::has_uncertain_attribute(item, bytes) {
+            return Declaration::Replaced;
+        }
+        match (item.child_by_field_name("body"), i) {
+            (None, 0) => return Declaration::External,
+            (Some(_), 0) => return Declaration::Replaced,
+            (Some(inline), _) => scope = inline,
+            (None, _) => return Declaration::Missing,
+        }
+    }
+    Declaration::Missing
+}
+
+#[cfg(not(feature = "dynamic"))]
+fn file_module(dir: &Path, names: &[&str], root: Option<&Path>) -> Declaration {
+    let mut found = Declaration::Missing;
+    for path in [
         dir.join("lib.rs"),
         dir.join("main.rs"),
         dir.join("mod.rs"),
         dir.with_extension("rs"),
-    ]
-    .iter()
-    .filter(|path| root.is_none_or(|root| path.starts_with(root)))
-    .any(|path| {
-        check_source(
-            path,
+    ] {
+        if root.is_some_and(|root| !path.starts_with(root)) {
+            continue;
+        }
+        if check_source(
+            &path,
             |_| true,
-            |root, bytes| {
-                if crate::rust_resolve::parse_scope_uses(bytes, root)
-                    .aliases
-                    .contains_key(name)
-                {
-                    return true;
+            |scope, bytes| {
+                match declaration(scope, names, bytes) {
+                    Declaration::Replaced => return true,
+                    Declaration::External => found = Declaration::External,
+                    Declaration::Missing => (),
                 }
-                root.named_children(&mut root.walk()).any(|item| {
-                    item.kind() == "mod_item"
-                        && item
-                            .child_by_field_name("name")
-                            .and_then(|n| n.utf8_text(bytes).ok())
-                            .is_some_and(|s| s.trim_start_matches("r#") == name)
-                        && (item.child_by_field_name("body").is_some()
-                            || crate::rust_resolve::has_uncertain_attribute(item, bytes))
-                })
+                false
             },
-        )
-    })
+        ) {
+            return Declaration::Replaced;
+        }
+    }
+    found
+}
+
+/// Resolve the module containing a response decision or constructor. Loose files
+/// use the sibling convention. Within a crate, every out-of-line declaration
+/// must select the file that supplied the summary.
+#[cfg(not(feature = "dynamic"))]
+pub(crate) fn unambiguous_response_module(
+    file: &Path,
+    root: Option<&Path>,
+    allow_entrypoint: bool,
+) -> bool {
+    let Some(root) = root else { return false };
+    if super::rust_crate_scope::partial_rust_tree(root) {
+        return false;
+    }
+    let package = crate::rust_resolve::find_crate_root(file, Some(root));
+    let src = package.as_ref().map(|dir| dir.join("src"));
+    let standalone = || {
+        allow_entrypoint
+            && package
+                .as_ref()
+                .is_some_and(|dir| super::rust_crate_scope::cargo_target_entrypoint(file, dir))
+    };
+    let (Some(mut dir), Some(mut child)) =
+        (file.parent(), file.file_stem().and_then(|s| s.to_str()))
+    else {
+        return false;
+    };
+    if src.as_ref().is_some_and(|src| !file.starts_with(src)) {
+        return standalone();
+    }
+    if matches!(child, "lib" | "main") && src.as_deref().is_none_or(|src| dir == src) {
+        return true;
+    }
+    if child == "mod" {
+        let (Some(parent), Some(name)) = (dir.parent(), dir.file_name().and_then(|s| s.to_str()))
+        else {
+            return false;
+        };
+        dir = parent;
+        child = name;
+    }
+    let mut names = Vec::new();
+    while dir.starts_with(root) {
+        // An inline parent has no source file here. Retain its descendants to
+        // check their declarations in the next enclosing source file.
+        names.push(child);
+        match file_module(dir, &names, Some(root)) {
+            Declaration::Replaced => return standalone(),
+            Declaration::External => names.clear(),
+            Declaration::Missing => (),
+        }
+        if dir == root || src.as_deref() == Some(dir) {
+            return src.is_none() || names.is_empty() || standalone();
+        }
+        let (Some(parent), Some(name)) = (dir.parent(), dir.file_name().and_then(|s| s.to_str()))
+        else {
+            return false;
+        };
+        dir = parent;
+        child = name;
+    }
+    false
 }
 
 fn check_source(
     path: &Path,
     relevant: impl Fn(&[u8]) -> bool,
-    check: impl Fn(Node, &[u8]) -> bool,
+    check: impl FnOnce(Node, &[u8]) -> bool,
 ) -> bool {
     const MAX_BYTES: u64 = 256 * 1024;
     let metadata = match std::fs::symlink_metadata(path) {

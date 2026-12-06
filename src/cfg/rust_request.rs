@@ -603,10 +603,9 @@ fn has_http_type_name(function: Node, text: &str, accepts: impl Fn(&str) -> bool
     })
 }
 
-pub(super) fn html_responder(function: Node, name: &str, code: &[u8]) -> bool {
-    let known = ["axum::response::Html", "rocket::response::content::RawHtml"];
+pub(super) fn type_parameter_shadows(function: Node, name: &str, code: &[u8]) -> bool {
     let root = name.split("::").next().unwrap_or_default();
-    if function
+    function
         .child_by_field_name("type_parameters")
         .is_some_and(|params| {
             params.named_children(&mut params.walk()).any(|param| {
@@ -616,7 +615,12 @@ pub(super) fn html_responder(function: Node, name: &str, code: &[u8]) -> bool {
                     .is_some_and(|n| n.trim_start_matches("r#") == root.trim_start_matches("r#"))
             })
         })
-    {
+}
+
+pub(super) fn html_responder(function: Node, name: &str, code: &[u8]) -> bool {
+    let known = ["axum::response::Html", "rocket::response::content::RawHtml"];
+    let root = name.split("::").next().unwrap_or_default();
+    if type_parameter_shadows(function, name, code) {
         return false;
     }
     FILE_SCOPE.with_borrow(|scope| {

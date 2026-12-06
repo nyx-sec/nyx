@@ -33,7 +33,7 @@ mod rust_crate_scope;
 mod rust_format_scope;
 pub use rust_crate_scope::RustCrateScopes;
 #[cfg(not(feature = "dynamic"))]
-pub(crate) use rust_format_scope::file_module_overridden;
+pub(crate) use rust_format_scope::{file_module_overridden, unambiguous_response_module};
 mod scan;
 mod source;
 mod summaries;

@@ -1283,3 +1283,191 @@ pub fn answer(request: &super::review::DeskRequest) -> super::review::DeskRespon
         );
     }
 }
+
+#[test]
+fn constant_operand_cannot_select_a_denial_response() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("response.rs"),
+        r#"
+pub struct RequestInfo { pub viewer: String, pub owner: String }
+pub struct DeskResponse { pub status: u16, pub body: String }
+impl DeskResponse {
+    pub fn show(body: &str) -> Self { Self { status: 200, body: body.to_string() } }
+    pub fn close(body: &str) -> Self { Self { status: 403, body: body.to_string() } }
+}
+"#,
+    )
+    .unwrap();
+    let accepted = r#"super::response::DeskResponse::show(&input.viewer)"#;
+    let rejected = r#"super::response::DeskResponse::close("private")"#;
+    let cases = [
+        (
+            "early",
+            format!("if input.viewer == input.owner || true {{ return {accepted}; }} {rejected}"),
+        ),
+        (
+            "deny_first",
+            format!(
+                "if false && (input.owner != input.viewer) {{ {rejected} }} else {{ {accepted} }}"
+            ),
+        ),
+        (
+            "explicit_tail",
+            format!(
+                "if true || input.owner == input.viewer {{ return {accepted}; }} return {rejected};"
+            ),
+        ),
+        (
+            "nested_values",
+            format!(
+                "{{ {{ if (input.owner == input.viewer) || true {{ {{ {accepted} }} }} else {{ {{ {rejected} }} }} }} }}"
+            ),
+        ),
+        (
+            "operand_return",
+            format!(
+                "if ({{ return {rejected}; input }}).owner == input.viewer || true {{ {accepted} }} else {{ {rejected} }}"
+            ),
+        ),
+        (
+            "skipped_operand",
+            format!(
+                "if true || ({{ return {rejected}; input }}).owner == input.viewer {{ {accepted} }} else {{ {rejected} }}"
+            ),
+        ),
+        (
+            "normal",
+            format!("if input.owner == input.viewer {{ {accepted} }} else {{ {rejected} }}"),
+        ),
+        (
+            "restrictive",
+            format!(
+                "if input.viewer == input.owner && false {{ {accepted} }} else {{ {rejected} }}"
+            ),
+        ),
+        (
+            "both_accepted",
+            format!(
+                "if true || input.owner == input.viewer {{ {accepted} }} else {{ {accepted} }}"
+            ),
+        ),
+        (
+            "discarded",
+            format!("if input.owner == input.viewer || true {{ {accepted}; }} {rejected}"),
+        ),
+        (
+            "prior_exit",
+            format!(
+                "return {rejected}; if true || input.owner == input.viewer {{ {accepted} }} else {{ {rejected} }}"
+            ),
+        ),
+    ];
+    for (name, body) in cases {
+        let source = format!(
+            "pub fn read(input: &super::response::RequestInfo) -> super::response::DeskResponse {{ {body} }}"
+        );
+        std::fs::write(dir.path().join(format!("{name}.rs")), source).unwrap();
+    }
+    let actual: BTreeSet<_> = scan_fixture_dir(dir.path(), AnalysisMode::Full)
+        .into_iter()
+        .filter(|finding| finding.id == "rs.auth.unreachable_denial")
+        .map(|finding| {
+            std::path::Path::new(&finding.path)
+                .file_stem()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    let expected = if cfg!(feature = "dynamic") {
+        BTreeSet::new()
+    } else {
+        BTreeSet::from([
+            "early".into(),
+            "deny_first".into(),
+            "explicit_tail".into(),
+            "nested_values".into(),
+            "skipped_operand".into(),
+        ])
+    };
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn unreachable_denial_uses_the_declared_response_module_and_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname='records'\nversion='0.1.0'\nedition='2021'\n[[bin]]\nname='moved'\npath='dashboard.rs'\n",
+    )
+    .unwrap();
+    let response = r#"pub struct RouteReply { status: u16, body: String }
+impl RouteReply {
+    pub fn yes(s: &str) -> Self { Self { status: 200, body: s.to_owned() } }
+    pub fn no(s: &str) -> Self { Self { status: 401, body: s.to_owned() } }
+}"#;
+    let handler = r#"pub fn choose(a: u32, b: u32) -> RouteReply {
+    if a == b || true { RouteReply::yes("here") } else { RouteReply::no("closed") }
+}"#;
+    let contract = "pub trait Make { fn yes(s: &str) -> Self; fn no(s: &str) -> Self; }";
+    std::fs::create_dir(src.join("bin")).unwrap();
+    let executable = format!("{response}\n{handler}\nfn main() {{}}");
+    for file in ["src/bin/delivery.rs", "src/bin/moved.rs", "dashboard.rs"] {
+        std::fs::write(dir.path().join(file), &executable).unwrap();
+    }
+    std::fs::write(
+        src.join("lib.rs"),
+        format!("{contract}\nmod active; mod ordinary; mod generic; #[cfg(any())] mod omitted; mod desk {{ mod model; mod nested; #[cfg(any())] mod inactive; }}"),
+    )
+    .unwrap();
+    for (name, decision) in [
+        ("active", handler.to_string()),
+        ("ordinary", handler.replace("fn choose(", "fn choose<T>(")),
+        (
+            "generic",
+            handler.replace("fn choose(", "fn choose<r#RouteReply: super::Make>("),
+        ),
+        ("omitted", handler.to_string()),
+        ("unreferenced", handler.to_string()),
+    ] {
+        std::fs::write(
+            src.join(format!("{name}.rs")),
+            format!("{response}\n{decision}"),
+        )
+        .unwrap();
+    }
+    let desk = src.join("desk");
+    std::fs::create_dir(&desk).unwrap();
+    std::fs::write(desk.join("model.rs"), response).unwrap();
+    for file in ["nested.rs", "inactive.rs"] {
+        std::fs::write(
+            desk.join(file),
+            handler.replace("RouteReply", "super::model::RouteReply"),
+        )
+        .unwrap();
+    }
+    let paths: BTreeSet<_> = scan_fixture_dir(dir.path(), AnalysisMode::Full)
+        .into_iter()
+        .filter(|d| d.id == "rs.auth.unreachable_denial")
+        .map(|d| {
+            std::path::PathBuf::from(d.path)
+                .file_name()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    let expected = if cfg!(feature = "dynamic") {
+        BTreeSet::new()
+    } else {
+        BTreeSet::from([
+            "active.rs".into(),
+            "ordinary.rs".into(),
+            "nested.rs".into(),
+            "delivery.rs".into(),
+            "dashboard.rs".into(),
+        ])
+    };
+    assert_eq!(paths, expected);
+}

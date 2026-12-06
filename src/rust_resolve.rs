@@ -40,26 +40,36 @@ pub(crate) fn has_uncertain_attribute(f: Node, code: &[u8]) -> bool {
     std::iter::successors(f.prev_named_sibling(), |n| n.prev_named_sibling())
         .filter(|n| !n.is_extra())
         .take_while(|n| n.kind() == "attribute_item")
-        .any(|item| {
-            !matches!(
-                item.named_child(0)
-                    .and_then(|a| a.named_child(0))
-                    .and_then(|n| n.utf8_text(code).ok()),
-                Some(
-                    "inline"
-                        | "cold"
-                        | "must_use"
-                        | "doc"
-                        | "allow"
-                        | "warn"
-                        | "deny"
-                        | "forbid"
-                        | "expect"
-                        | "deprecated"
-                        | "track_caller"
-                )
-            )
-        })
+        .any(|item| uncertain_attribute(item, code))
+}
+
+#[cfg(not(feature = "dynamic"))]
+pub(crate) fn uncertain_module_body(scope: Node, code: &[u8]) -> bool {
+    scope.has_error()
+        || scope
+            .named_children(&mut scope.walk())
+            .any(|item| item.kind() == "inner_attribute_item" && uncertain_attribute(item, code))
+}
+
+fn uncertain_attribute(item: Node, code: &[u8]) -> bool {
+    !matches!(
+        item.named_child(0)
+            .and_then(|a| a.named_child(0))
+            .and_then(|n| n.utf8_text(code).ok()),
+        Some(
+            "inline"
+                | "cold"
+                | "must_use"
+                | "doc"
+                | "allow"
+                | "warn"
+                | "deny"
+                | "forbid"
+                | "expect"
+                | "deprecated"
+                | "track_caller"
+        )
+    )
 }
 
 /// Per-file Rust import surface produced once during pass 1.
