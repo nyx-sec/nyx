@@ -2135,6 +2135,38 @@ fn rust_raw_pointer_requires_an_explicit_drop_of_its_box() {
     let samples = [
         ("direct", format!("{owner}{borrow}{release}{access}"), true),
         (
+            "unrelated_call",
+            format!("{owner}{borrow}record(7u32); {release}{access}"),
+            true,
+        ),
+        (
+            "pointer_replacement_call",
+            format!(
+                "{owner}let mut raw = &mut *slot as *mut u32; redirect(&mut raw); {release}{access}"
+            ),
+            false,
+        ),
+        (
+            "linted_item",
+            format!("#[allow(dead_code)] struct Tag; {owner}{borrow}drop(slot); {access}"),
+            true,
+        ),
+        (
+            "returned_before_allocation",
+            format!("return; {owner}{borrow}{release}{access}"),
+            false,
+        ),
+        (
+            "returned_from_argument",
+            format!("{owner}{borrow}{release}unsafe {{ std::ptr::write(raw, {{return; 1}}); }}"),
+            false,
+        ),
+        (
+            "access_in_return",
+            format!("{owner}{borrow}{release}return unsafe {{ std::ptr::read(raw); }};"),
+            true,
+        ),
+        (
             "block_tail",
             format!("let raw = {{ {owner}{borrow}drop(slot); raw }}; {access}"),
             true,
@@ -2312,4 +2344,67 @@ fn rust_box_borrow_resolves_names_in_the_declaring_module() {
             assert!(names.is_empty(), "{names:?}");
         }
     }
+}
+
+#[test]
+fn rust_box_borrow_checks_custom_crate_roots_and_included_files() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = common::test_config(nyx_scanner::utils::config::AnalysisMode::Ast);
+    cfg.scanner.verify = false;
+    std::fs::write(
+        root.path().join("Cargo.toml"),
+        "[package]\nname='storage'\nversion='0.0.1'\nedition='2015'\n[lib]\npath='engine.rs'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join("alternate.rs"),
+        "extern crate std as actual; pub use self::actual::{boxed,ptr}; pub mod mem { pub fn drop<T>(value: T) { super::actual::mem::forget(value) } }",
+    ).unwrap();
+    std::fs::write(
+        root.path().join("client.rs"),
+        "use std::{boxed::Box, mem, ptr}; fn inspect(value: u32) { let mut item = Box::new(9u32); let raw = &mut *item as *mut u32; mem::drop(item); unsafe { ptr::write(raw, value); } }",
+    ).unwrap();
+    let file = root.path().join("engine.rs");
+    for (entry, expected) in [
+        ("mod client;", true),
+        (
+            "#![no_std]\n#[path=\"alternate.rs\"] mod std; mod client;",
+            false,
+        ),
+        ("mod client { include!(\"client.rs\"); }", false),
+    ] {
+        std::fs::write(&file, entry).unwrap();
+        let findings = nyx_scanner::scan_no_index(root.path(), &cfg).unwrap();
+        assert_eq!(
+            findings
+                .iter()
+                .any(|d| d.id == "rs.memory.dropped_box_borrow"),
+            expected && !cfg!(feature = "dynamic"),
+            "{entry}"
+        );
+    }
+}
+
+#[test]
+fn rust_box_borrow_checks_each_access_to_the_released_allocation() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("app.rs"),
+        "fn apply(value: u32) {
+        let mut item = Box::new(3u32);
+        let raw = &mut *item as *mut u32;
+        std::mem::drop(item);
+        unsafe { std::ptr::write(raw, value); }
+        unsafe { std::ptr::write(raw, value); }
+    }",
+    )
+    .unwrap();
+    let mut cfg = common::test_config(nyx_scanner::utils::config::AnalysisMode::Ast);
+    cfg.scanner.verify = false;
+    let findings = nyx_scanner::scan_no_index(root.path(), &cfg).unwrap();
+    let count = findings
+        .iter()
+        .filter(|d| d.id == "rs.memory.dropped_box_borrow")
+        .count();
+    assert_eq!(count, if cfg!(feature = "dynamic") { 0 } else { 2 });
 }

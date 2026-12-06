@@ -19,6 +19,55 @@ fn path_is(n: Node, target: StandardPath, bytes: &[u8], scope: CrateScope) -> bo
     type_path(n, bytes).is_some_and(|p| resolves_to_std_path(n, bytes, p, target, scope))
 }
 
+fn affects_scope(n: Node, bytes: &[u8]) -> bool {
+    matches!(n.kind(), "attribute_item" | "inner_attribute_item")
+        && !n
+            .named_child(0)
+            .and_then(|attr| attr.named_child(0))
+            .and_then(|name| ident(name, bytes))
+            .is_some_and(|name| {
+                matches!(
+                    name,
+                    "allow" | "warn" | "deny" | "forbid" | "expect" | "doc"
+                )
+            })
+}
+
+fn scalar_literal(n: Node) -> bool {
+    matches!(
+        n.kind(),
+        "integer_literal" | "boolean_literal" | "char_literal" | "float_literal"
+    )
+}
+
+// Arguments are evaluated before their call. A return from a nested closure,
+// item or conditional arm need not leave the calling function.
+fn returns_before_value(n: Node, fuel: &mut u16) -> bool {
+    if *fuel == 0 {
+        return false;
+    }
+    *fuel -= 1;
+    match n.kind() {
+        "return_expression" => true,
+        "block"
+            if n.named_child(0)
+                .is_some_and(|first| first.kind() == "label") =>
+        {
+            false
+        }
+        "call_expression"
+        | "arguments"
+        | "expression_statement"
+        | "parenthesized_expression"
+        | "unsafe_block"
+        | "block" => children(n).any(|child| returns_before_value(child, fuel)),
+        "let_declaration" => n
+            .child_by_field_name("value")
+            .is_some_and(|v| returns_before_value(v, fuel)),
+        _ => false,
+    }
+}
+
 // A bare function call can resolve to a local value as well as an item.
 // Only accept the prelude drop when every enclosing scope is visible.
 fn is_prelude_drop(site: Node, bytes: &[u8]) -> bool {
@@ -46,10 +95,9 @@ fn is_prelude_drop(site: Node, bytes: &[u8]) -> bool {
                         .any(|k| k.trim_start_matches("r#") == "drop")
                     || super::has_item_macro(parent)
                     || children(parent).any(|item| {
-                        matches!(
-                            item.kind(),
-                            "attribute_item" | "inner_attribute_item" | "foreign_mod_item"
-                        ) || name_field(item, "name", bytes) == Some("drop")
+                        affects_scope(item, bytes)
+                            || item.kind() == "foreign_mod_item"
+                            || name_field(item, "name", bytes) == Some("drop")
                             || (item.kind() == "let_declaration"
                                 && item.end_byte() <= child.start_byte()
                                 && !item.child_by_field_name("pattern").is_some_and(|p| {
@@ -125,32 +173,37 @@ impl<'s> Borrows<'s> {
 
     fn call(&mut self, n: Node) -> Option<Value> {
         let function = n.child_by_field_name("function")?;
-        let mut args = children(n.child_by_field_name("arguments")?);
-        let Some(arg) = args.next() else {
-            return self.forget();
-        };
-        if args.next().is_some() {
-            return self.forget();
-        }
+        let arguments = n.child_by_field_name("arguments")?;
+        let mut args = children(arguments);
+        let single = args.next().filter(|_| args.next().is_none());
         let path = function.child_by_field_name("path");
         if name_field(function, "name", self.bytes) == Some("new")
-            && matches!(
-                arg.kind(),
-                "integer_literal" | "boolean_literal" | "char_literal" | "float_literal"
-            )
+            && single.is_some_and(scalar_literal)
             && path.is_some_and(|p| path_is(p, StandardPath::Box, self.bytes, self.scope))
         {
             return Some(Value::Owner(n.id()));
         }
-        let Some(Some(Value::Owner(id))) = self.binding(arg).copied() else {
-            return self.forget();
-        };
-        if (ident(function, self.bytes) == Some("drop") && is_prelude_drop(n, self.bytes))
-            || (name_field(function, "name", self.bytes) == Some("drop")
-                && path.is_some_and(|p| path_is(p, StandardPath::Mem, self.bytes, self.scope)))
+        if let Some(arg) = single
+            && let Some(Some(Value::Owner(id))) = self.binding(arg).copied()
+            && ((ident(function, self.bytes) == Some("drop") && is_prelude_drop(n, self.bytes))
+                || (name_field(function, "name", self.bytes) == Some("drop")
+                    && path.is_some_and(|p| path_is(p, StandardPath::Mem, self.bytes, self.scope))))
         {
             self.released.insert(id);
             self.binding(arg)?.take();
+            return None;
+        }
+        // A direct call receiving only values cannot replace a local pointer.
+        // Moved owners have an unknown destination, so forget those bindings.
+        if type_path(function, self.bytes).is_some()
+            && children(arguments)
+                .all(|arg| ident(arg, self.bytes).is_some() || scalar_literal(arg))
+        {
+            for arg in children(arguments) {
+                if let Some(owner @ Some(Value::Owner(_))) = self.binding(arg) {
+                    owner.take();
+                }
+            }
             return None;
         }
         self.forget()
@@ -165,6 +218,10 @@ impl<'s> Borrows<'s> {
             return self.forget();
         }
         self.remaining -= 1;
+        if n.kind() == "call_expression" && returns_before_value(n, &mut 128) {
+            self.remaining = 0;
+            return None;
+        }
         if n == sink {
             let arg = children(n.child_by_field_name("arguments")?).next()?;
             if let Some(Some(Value::Pointer(id))) = self.binding(arg).copied() {
@@ -173,6 +230,19 @@ impl<'s> Borrows<'s> {
             return None;
         }
         match n.kind() {
+            "return_expression" => {
+                if let Some(value) = children(n).next() {
+                    self.evaluate(value, sink, depth + 1, found);
+                }
+                self.remaining = 0;
+                None
+            }
+            "block"
+                if n.named_child(0)
+                    .is_some_and(|first| first.kind() == "label") =>
+            {
+                self.forget()
+            }
             "block" => {
                 self.bindings.push(BTreeMap::new());
                 let mut value = None;
@@ -233,9 +303,7 @@ pub(crate) fn uses_dropped_box(call: Node, bytes: &[u8], scope: CrateScope) -> b
         || !path_is(path, StandardPath::Pointer, bytes, scope)
         || std::iter::successors(Some(call), |n| n.parent()).any(|n| {
             matches!(n.kind(), "source_file" | "declaration_list" | "block")
-                && (super::has_item_macro(n)
-                    || children(n)
-                        .any(|c| matches!(c.kind(), "attribute_item" | "inner_attribute_item")))
+                && (super::has_item_macro(n) || children(n).any(|c| affects_scope(c, bytes)))
         })
     {
         return false;
