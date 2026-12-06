@@ -455,7 +455,7 @@ pub struct NodeInfo {
     /// Exact behavior of a keyed header getter or HTTP rejection constructor.
     #[cfg(not(feature = "dynamic"))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rust_credential_role: Option<crate::cfg::rust_credential::ResponseOrHeader>,
+    pub rust_credential_role: Option<crate::cfg::rust_credential::CredentialMethodRole>,
     /// Rust only: this node binds the final component of a `std::path::Path`
     /// (`Path::new(s).file_name()`), at most converted to a string or
     /// defaulted to a plain-name literal.  Set by
