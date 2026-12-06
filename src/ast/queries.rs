@@ -633,6 +633,22 @@ impl ParsedSource<'_> {
         {
             return None;
         }
+        #[cfg(not(feature = "dynamic"))]
+        if meta.id == "rs.memory.dropped_box_borrow"
+            && !(cfg
+                .rust_include_paths
+                .as_ref()
+                .is_some_and(|files| !files.contains(self.path))
+                && vuln_node.is_some_and(|call| {
+                    crate::patterns::rust::box_borrow::uses_dropped_box(
+                        call,
+                        self.bytes,
+                        cfg.rust_crate_scopes.as_deref().map(|s| (s, self.path)),
+                    )
+                }))
+        {
+            return None;
+        }
         if meta.id == "rs.memory.int_to_ptr"
             && !(cfg
                 .rust_include_paths

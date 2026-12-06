@@ -1,4 +1,7 @@
 //! Crate-root extern names and Cargo dependency aliases.
+#[cfg(not(feature = "dynamic"))]
+#[path = "rust_borrow_modules.rs"]
+mod borrow_modules;
 use crate::patterns::rust::{conditional_item, has_item_macro, name_field};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -26,19 +29,53 @@ impl Prelude {
 pub struct RustCrateScopes {
     roots: BTreeMap<PathBuf, BTreeMap<PathBuf, Prelude>>,
     uncertain_vector_modules: BTreeSet<PathBuf>,
+    #[cfg(not(feature = "dynamic"))]
+    partial_borrow_root: bool,
+    #[cfg(not(feature = "dynamic"))]
+    relocated_borrow_files: BTreeSet<PathBuf>,
+    #[cfg(not(feature = "dynamic"))]
+    #[serde(skip)]
+    explicit_targets: BTreeSet<PathBuf>,
     dependencies: BTreeMap<PathBuf, BTreeSet<String>>,
     map_root_scopes: BTreeMap<PathBuf, bool>,
 }
 
+fn partial_rust_tree(root: &Path) -> bool {
+    root.ancestors().skip(1).any(|dir| {
+        ["Cargo.toml", "lib.rs", "main.rs", "mod.rs"]
+            .iter()
+            .any(|name| dir.join(name).is_file())
+    })
+}
+
 impl RustCrateScopes {
+    #[cfg(not(feature = "dynamic"))]
+    pub(crate) fn check_borrow_root(
+        &mut self,
+        root: &Path,
+        files: &[PathBuf],
+        redirects: &[&PathBuf],
+    ) {
+        self.partial_borrow_root = partial_rust_tree(root);
+        if !self.partial_borrow_root {
+            match borrow_modules::relocated(self, root, files, redirects) {
+                Some(relocated) => self.relocated_borrow_files = relocated,
+                None => self.partial_borrow_root = true,
+            }
+        }
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    pub(crate) fn standard_borrow_scope(&self, file: &Path) -> bool {
+        !self.partial_borrow_root
+            && !self.relocated_borrow_files.contains(file)
+            && self.standard_map_scope(file)
+    }
+
     pub(crate) fn collect_vector_modules(&mut self, root: &Path, files: &[&PathBuf]) {
         // Scanning only a package's subtree can omit its macro imports and
         // declaring modules. This also applies to loose Rust module trees.
-        if root.ancestors().skip(1).any(|dir| {
-            ["Cargo.toml", "lib.rs", "main.rs", "mod.rs"]
-                .iter()
-                .any(|name| dir.join(name).is_file())
-        }) {
+        if partial_rust_tree(root) {
             self.uncertain_vector_modules.insert(root.to_owned());
         }
         for file in files {
@@ -107,12 +144,30 @@ impl RustCrateScopes {
             }
             let manifest = parent.join("Cargo.toml");
             if let Ok(meta) = manifest.symlink_metadata() {
-                let blocked = if meta.is_file() {
-                    cargo_std_dependencies(&manifest)
-                } else {
-                    None
+                let table = meta.is_file().then(|| cargo_manifest(&manifest)).flatten();
+                #[cfg(not(feature = "dynamic"))]
+                if let Some(table) = &table {
+                    let targets = ["bin", "example", "test", "bench"]
+                        .into_iter()
+                        .filter_map(|kind| table.get(kind).and_then(toml::Value::as_array))
+                        .flatten()
+                        .chain(table.get("lib"));
+                    self.explicit_targets.extend(
+                        targets
+                            .filter_map(|target| Some(parent.join(target.get("path")?.as_str()?))),
+                    );
+                    if let Some(path) = table
+                        .get("package")
+                        .and_then(|pkg| pkg.get("build"))
+                        .and_then(toml::Value::as_str)
+                    {
+                        self.explicit_targets.insert(parent.join(path));
+                    }
                 }
-                .unwrap_or_else(|| ["core".to_owned(), "std".to_owned()].into());
+                let blocked = table
+                    .as_ref()
+                    .map(cargo_std_dependencies)
+                    .unwrap_or_else(|| ["core".to_owned(), "std".to_owned()].into());
                 self.dependencies.insert(parent.to_path_buf(), blocked);
             }
         }
@@ -120,6 +175,20 @@ impl RustCrateScopes {
             file.file_name().and_then(|n| n.to_str()),
             Some("main.rs" | "lib.rs")
         );
+        #[cfg(not(feature = "dynamic"))]
+        let entrypoint = entrypoint
+            || self.explicit_targets.contains(file)
+            || dir
+                .ancestors()
+                .find(|ancestor| self.dependencies.contains_key(*ancestor))
+                .is_some_and(|package| {
+                    (dir == package && file.file_name().is_some_and(|name| name == "build.rs"))
+                        || dir.strip_prefix(package).is_ok_and(|rel| {
+                            ["src/bin", "tests", "benches", "examples"]
+                                .iter()
+                                .any(|path| rel == Path::new(path))
+                        })
+                });
         let Ok(text) = std::str::from_utf8(bytes) else {
             return;
         };
@@ -206,6 +275,10 @@ impl RustCrateScopes {
     }
 
     pub(crate) fn has_bindings(&self) -> bool {
+        #[cfg(not(feature = "dynamic"))]
+        if self.partial_borrow_root {
+            return true;
+        }
         !self.uncertain_vector_modules.is_empty()
             || !self.roots.is_empty()
             || self.dependencies.values().any(|deps| !deps.is_empty())
@@ -266,16 +339,19 @@ fn read_bounded(path: &Path, limit: u64) -> Option<Vec<u8>> {
 }
 
 // A dependency's local name is the name Cargo enters in the external prelude.
-fn cargo_std_dependencies(path: &Path) -> Option<BTreeSet<String>> {
+fn cargo_manifest(path: &Path) -> Option<toml::Table> {
     let bytes = read_bounded(path, 1024 * 1024)?;
-    let manifest: toml::Table = std::str::from_utf8(&bytes).ok()?.parse().ok()?;
+    std::str::from_utf8(&bytes).ok()?.parse().ok()
+}
+
+fn cargo_std_dependencies(manifest: &toml::Table) -> BTreeSet<String> {
     let targets = manifest
         .get("target")
         .and_then(toml::Value::as_table)
         .into_iter()
         .flat_map(|targets| targets.values().filter_map(toml::Value::as_table));
     let mut blocked = BTreeSet::new();
-    for table in std::iter::once(&manifest).chain(targets) {
+    for table in std::iter::once(manifest).chain(targets) {
         for kind in [
             "dependencies",
             "dev-dependencies",
@@ -292,5 +368,5 @@ fn cargo_std_dependencies(path: &Path) -> Option<BTreeSet<String>> {
             }
         }
     }
-    Some(blocked)
+    blocked
 }
