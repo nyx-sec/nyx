@@ -423,16 +423,52 @@ fn returned_record_separates_named_inputs() {
 #[cfg(not(feature = "dynamic"))]
 #[test]
 fn indexed_request_member_names_the_read_in_the_static_report() {
-    let source = "function next(req, res) {\n  const key = req.query.view;\n  const target = req.query[key];\n  return res.redirect(target);\n}\n";
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("route.js"), source).unwrap();
-    let findings = scan_fixture_dir(dir.path(), AnalysisMode::Full);
-    let reads: Vec<_> = findings
-        .iter()
-        .filter(|finding| finding.id.starts_with("taint-open-redirect") && finding.line == 4)
-        .filter_map(|finding| finding.evidence.as_ref()?.source.as_ref())
-        .filter(|source| source.snippet.as_deref() == Some("req.query"))
-        .map(|source| (source.line, source.col))
-        .collect();
-    assert_eq!(reads, vec![(3, 18)]);
+    let source = "function next(req, res) {\n  const key = req.query.view;\n  /* 🦊 */ const target = req.query[key];\n  return res.redirect(target);\n}\n";
+    let col = source.lines().nth(2).unwrap().find("req.query").unwrap() as u32 + 1;
+    for extension in ["js", "ts"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("route.{extension}"));
+        std::fs::write(&path, source).unwrap();
+        let findings = scan_fixture_dir(dir.path(), AnalysisMode::Full);
+        let matching: Vec<_> = findings
+            .iter()
+            .filter(|finding| finding.id.starts_with("taint-open-redirect") && finding.line == 4)
+            .filter(|finding| {
+                finding
+                    .evidence
+                    .as_ref()
+                    .and_then(|e| e.source.as_ref())
+                    .and_then(|s| s.snippet.as_deref())
+                    == Some("req.query")
+            })
+            .collect();
+        let [finding] = matching.as_slice() else {
+            panic!(
+                "{extension}: expected one redirect from the indexed read, got {}",
+                matching.len()
+            );
+        };
+        assert_eq!(finding.id, format!("taint-open-redirect (source 3:{col})"));
+        let evidence = finding.evidence.as_ref().unwrap();
+        let read = evidence.source.as_ref().unwrap();
+        assert_eq!(read.snippet.as_deref(), Some("req.query"));
+        assert_eq!((read.line, read.col), (3, col));
+        let [first, last] = evidence.flow_steps.as_slice() else {
+            panic!("{extension}: expected the member read and the redirect");
+        };
+        assert!(matches!(
+            first.kind,
+            nyx_scanner::evidence::FlowStepKind::Source
+        ));
+        assert_eq!(first.callee.as_deref(), Some("req.query"));
+        assert_eq!(
+            (first.file.as_str(), first.line, first.col),
+            (read.path.as_str(), read.line, read.col)
+        );
+        assert!(matches!(
+            last.kind,
+            nyx_scanner::evidence::FlowStepKind::Sink
+        ));
+        assert_eq!((first.step, last.step, last.line), (1, 2, 4));
+    }
 }
