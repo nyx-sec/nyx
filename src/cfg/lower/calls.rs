@@ -420,6 +420,20 @@ fn emit_call_arg_sources(
                 first_member_text(*child, code, true)
             };
 
+            // An expression-bodied callback can return the classified member
+            // directly. Its source starts at the property read, after the arrow.
+            let callback_member = if js && child.fkind() == "arrow_function" {
+                child
+                    .child_by_field_name("body")
+                    .filter(|body| {
+                        body.fkind() == "member_expression"
+                            && text_of(*body, code) == member_text.as_deref()
+                    })
+                    .map(|body| (body.start_byte(), body.end_byte()))
+            } else {
+                None
+            };
+
             let mut src_labels: SmallVec<[DataLabel; 2]> = SmallVec::new();
             src_labels.push(DataLabel::Source(caps));
 
@@ -427,7 +441,7 @@ fn emit_call_arg_sources(
                 kind: StmtKind::Seq,
                 call: CallMeta {
                     callee: member_text,
-                    callee_span: request_source,
+                    callee_span: request_source.or(callback_member),
                     ..Default::default()
                 },
                 taint: TaintMeta {
