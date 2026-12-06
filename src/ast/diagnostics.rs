@@ -128,6 +128,32 @@ pub(super) fn build_taint_diag(
         .or(finding.source_span)
         .or_else(|| source_info.map(|i| i.classification_span().0))
         .unwrap_or(call_site_byte);
+    // A local source call may follow the acquisition of its receiver or
+    // arguments. When the trace contains that classified call in the same
+    // function, place the static finding's source label on the call it names.
+    #[cfg(not(feature = "dynamic"))]
+    let source_byte = source_info
+        .filter(|info| {
+            finding.source != finding.sink
+                && info.call.callee.is_some()
+                && info
+                    .taint
+                    .labels
+                    .iter()
+                    .any(|label| matches!(label, crate::labels::DataLabel::Source(_)))
+                && finding.flow_steps.first().is_some_and(|first| {
+                    first.cfg_node != finding.source
+                        && info.ast.enclosing_func.is_some()
+                        && cfg_graph.node_weight(first.cfg_node).is_some_and(|start| {
+                            start.ast.enclosing_func == info.ast.enclosing_func
+                        })
+                })
+                && finding.flow_steps.iter().any(|step| {
+                    step.cfg_node == finding.source
+                        && matches!(step.op_kind, crate::evidence::FlowStepKind::Call)
+                })
+        })
+        .map_or(source_byte, |info| info.classification_span().0);
     let source_point = byte_offset_to_point(tree, source_byte);
 
     // Prefer the source CFG node's callee string when it's a call expression

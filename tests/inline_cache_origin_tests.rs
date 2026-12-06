@@ -419,3 +419,20 @@ fn returned_record_separates_named_inputs() {
         assert_eq!(record_redirect_lines(ext, src), [10], "{ext}");
     }
 }
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn indexed_request_member_names_the_read_in_the_static_report() {
+    let source = "function next(req, res) {\n  const key = req.query.view;\n  const target = req.query[key];\n  return res.redirect(target);\n}\n";
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("route.js"), source).unwrap();
+    let findings = scan_fixture_dir(dir.path(), AnalysisMode::Full);
+    let reads: Vec<_> = findings
+        .iter()
+        .filter(|finding| finding.id.starts_with("taint-open-redirect") && finding.line == 4)
+        .filter_map(|finding| finding.evidence.as_ref()?.source.as_ref())
+        .filter(|source| source.snippet.as_deref() == Some("req.query"))
+        .map(|source| source.line)
+        .collect();
+    assert_eq!(reads, vec![3]);
+}
