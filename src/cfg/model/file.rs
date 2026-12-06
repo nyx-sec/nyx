@@ -137,6 +137,7 @@ pub struct BodyMeta {
 
 /// A single executable body's CFG plus metadata.
 #[derive(Debug)]
+#[cfg_attr(not(feature = "dynamic"), derive(Clone))]
 pub struct BodyCfg {
     pub meta: BodyMeta,
     pub graph: Cfg,
@@ -174,6 +175,7 @@ pub type PromisifyAliases = HashMap<String, PromisifyAlias>;
 
 /// All CFGs for a file.
 #[derive(Debug)]
+#[cfg_attr(not(feature = "dynamic"), derive(Clone))]
 pub struct FileCfg {
     #[cfg(not(feature = "dynamic"))]
     pub(crate) rust_credential_comparisons: Vec<crate::cfg::rust_credential::Comparison>,

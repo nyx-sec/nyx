@@ -217,7 +217,15 @@ pub(super) fn accessor(init: Node, code: &[u8]) -> Option<StringAccessor> {
     if recv.kind() != "identifier" {
         return None;
     }
-    let decl = init.parent()?;
+    formal_accessor(init.parent()?, recv, method, code)
+}
+
+pub(super) fn formal_accessor(
+    decl: Node,
+    recv: Node,
+    method: &str,
+    code: &[u8],
+) -> Option<StringAccessor> {
     let block = decl.parent()?;
     let func = block.parent()?;
     if block.kind() != "block"

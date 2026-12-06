@@ -122,6 +122,8 @@ mod rust_collections;
 pub(crate) mod rust_credential;
 mod rust_fixed_map_slots;
 pub(crate) mod rust_format_dirs;
+#[cfg(not(feature = "dynamic"))]
+pub(crate) mod rust_format_input;
 mod rust_fs;
 mod rust_meta_refresh;
 mod rust_receivers;

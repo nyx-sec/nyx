@@ -3638,6 +3638,11 @@ pub(in crate::cfg) fn push_node<'a>(
         string_prefix,
         string_concat_tail,
         format_path_root: None,
+        format_input: if lang == "rust" {
+            rust_format_input::candidate(ast, code)
+        } else {
+            None
+        },
         directory_format: if rust_composes_uses {
             call_ast.and_then(|n| crate::cfg::rust_format_dirs::directory_format(n, code))
         } else {
