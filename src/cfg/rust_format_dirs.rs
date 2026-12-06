@@ -226,26 +226,25 @@ pub(super) fn accessor(init: Node, code: &[u8]) -> Option<StringAccessor> {
     {
         return None;
     }
-    let name = node_str(recv, code)?;
+    let spelling = |n: Node| node_str(n, code).map(|s| s.trim_start_matches("r#"));
+    let name = spelling(recv)?;
     // Only an unshadowed formal in the outer function block has the type on
     // the signature. Pattern bindings and statement macros can hide it.
     for stmt in std::iter::successors(decl.prev_named_sibling(), |s| s.prev_named_sibling()) {
         match stmt.kind() {
             "let_declaration"
-                if stmt.child_by_field_name("pattern").is_some_and(|p| {
-                    p.kind() == "identifier" && node_str(p, code) != Some(name)
-                }) => {}
+                if stmt
+                    .child_by_field_name("pattern")
+                    .is_some_and(|p| p.kind() == "identifier" && spelling(p) != Some(name)) => {}
             _ if stmt.is_extra() => {}
             _ => return None,
         }
     }
     let params = func.child_by_field_name("parameters")?;
     let mut cursor = params.walk();
-    let param = params.named_children(&mut cursor).find(|p| {
-        p.child_by_field_name("pattern")
-            .and_then(|n| node_str(n, code))
-            == Some(name)
-    })?;
+    let param = params
+        .named_children(&mut cursor)
+        .find(|p| p.child_by_field_name("pattern").and_then(spelling) == Some(name))?;
     let ty = param.child_by_field_name("type")?;
     let ty = if ty.kind() == "reference_type" {
         ty.child_by_field_name("type")?

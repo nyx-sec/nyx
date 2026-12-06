@@ -175,6 +175,8 @@ pub type PromisifyAliases = HashMap<String, PromisifyAlias>;
 /// All CFGs for a file.
 #[derive(Debug)]
 pub struct FileCfg {
+    #[cfg(not(feature = "dynamic"))]
+    pub(crate) rust_credential_comparisons: Vec<crate::cfg::rust_credential::Comparison>,
     pub bodies: Vec<BodyCfg>,
     pub summaries: FuncSummaries,
     /// Import alias bindings: local alias → (original name, module path).
